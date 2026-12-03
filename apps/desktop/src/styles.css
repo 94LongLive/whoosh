@@ -89,6 +89,26 @@ html, body, #root {
   background: #fef3c7;
   color: #92400e;
 }
+.chip-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: rgba(30, 36, 56, 0.12);
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  font-weight: 800;
+  cursor: pointer;
+}
+.chip-close-btn:hover {
+  background: rgba(30, 36, 56, 0.24);
+}
 .top-notify-bar {
   margin-bottom: 14px;
   padding: 10px 16px;

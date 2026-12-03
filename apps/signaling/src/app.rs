@@ -186,6 +186,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/local/whoosh.web.net_config.v1",
             put(web_net_config_handler).post(web_net_config_handler),
         )
+        .route("/network/addresses", get(network_addresses_handler))
         .route("/__whoosh_stream/status", get(stream_status_handler));
 
     Router::new()
@@ -1172,6 +1173,190 @@ async fn stream_status_handler(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
+fn probe_default_route_ipv4() -> Option<std::net::Ipv4Addr> {
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr() {
+                    let ip = *local.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn enumerate_interface_ipv4s() -> Vec<(String, std::net::Ipv4Addr)> {
+    let mut results = Vec::new();
+    // Try Linux `ip -o -4 addr show` first
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-o", "-4", "addr", "show"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 && parts[2] == "inet" {
+                    let iface = parts[1].to_string();
+                    if let Some(ip_str) = parts[3].split('/').next() {
+                        if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                                results.push((iface, ip));
+                            }
+                        }
+                    }
+                }
+            }
+            if !results.is_empty() {
+                return results;
+            }
+        }
+    }
+
+    // Fallback to macOS / BSD `ifconfig`
+    if let Ok(out) = std::process::Command::new("ifconfig").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut current_iface = String::new();
+            for line in text.lines() {
+                if !line.starts_with('\t') && !line.starts_with(' ') {
+                    if let Some(name) = line.split(':').next() {
+                        current_iface = name.trim().to_string();
+                    }
+                } else {
+                    let trimmed = line.trim_start();
+                    if let Some(rest) = trimmed.strip_prefix("inet ") {
+                        if let Some(ip_str) = rest.split_whitespace().next() {
+                            if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local()
+                                {
+                                    results.push((current_iface.clone(), ip));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results
+}
+
+#[cfg(windows)]
+fn enumerate_interface_ipv4s() -> Vec<(String, std::net::Ipv4Addr)> {
+    let mut results = Vec::new();
+    if let Ok(out) = std::process::Command::new("ipconfig").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("IPv4") || line.contains("IP Address") {
+                    if let Some((_, rhs)) = line.rsplit_once(':') {
+                        let ip_str = rhs.trim().trim_end_matches("(Preferred)").trim();
+                        if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                                results.push(("LAN".to_string(), ip));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    results
+}
+
+fn detect_network_candidates(web_port: u16) -> (String, Vec<Value>) {
+    let mut ordered_ips: Vec<(String, std::net::Ipv4Addr)> = Vec::new();
+    let iface_ips = enumerate_interface_ipv4s();
+
+    if let Some(primary) = probe_default_route_ipv4() {
+        let primary_iface = iface_ips
+            .iter()
+            .find(|(_, ip)| *ip == primary)
+            .map(|(iface, _)| iface.clone())
+            .unwrap_or_default();
+        ordered_ips.push((primary_iface, primary));
+    }
+
+    for (iface, ip) in iface_ips {
+        if !ordered_ips.iter().any(|(_, existing)| *existing == ip) {
+            ordered_ips.push((iface, ip));
+        }
+    }
+
+    let mut candidates: Vec<Value> = Vec::new();
+
+    if let Ok(pub_origin) = std::env::var("WHOOSH_PUBLIC_WEB_ORIGIN") {
+        let trimmed = pub_origin.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            candidates.push(json!({
+                "label": format!("公网地址 · {trimmed}"),
+                "origin": trimmed,
+                "host": trimmed,
+                "kind": "public"
+            }));
+        }
+    }
+
+    let default_lan_ip = ordered_ips
+        .first()
+        .map(|(_, ip)| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+
+    for (iface, ip) in &ordered_ips {
+        let ip_str = ip.to_string();
+        let label = if iface.is_empty() {
+            format!("局域网 IP · {ip_str}:{web_port}")
+        } else {
+            format!("局域网 IP ({iface}) · {ip_str}:{web_port}")
+        };
+        candidates.push(json!({
+            "label": label,
+            "origin": format!("http://{ip_str}:{web_port}"),
+            "host": ip_str,
+            "kind": "lan"
+        }));
+    }
+
+    candidates.push(json!({
+        "label": format!("仅本机调试 · 127.0.0.1:{web_port}"),
+        "origin": format!("http://127.0.0.1:{web_port}"),
+        "host": "127.0.0.1",
+        "kind": "loopback"
+    }));
+
+    (default_lan_ip, candidates)
+}
+
+async fn network_addresses_handler(State(state): State<Arc<AppState>>) -> Response {
+    let web_port = std::env::var("WHOOSH_WEB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(5179);
+    let (default_lan_ip, candidates) = detect_network_candidates(web_port);
+    let default_origin = candidates
+        .first()
+        .and_then(|c| c.get("origin"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{web_port}"));
+
+    Json(ApiResponse::ok(json!({
+        "default_lan_ip": default_lan_ip,
+        "default_origin": default_origin,
+        "web_port": web_port,
+        "http_port": state.core.http_port,
+        "candidates": candidates
+    })))
+    .into_response()
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     ws.on_upgrade(move |socket| handle_ws_socket(socket, state))
 }
@@ -1502,5 +1687,30 @@ mod tests {
 
         let echo_a = tokio::time::timeout(Duration::from_millis(80), ws_a.next()).await;
         assert!(echo_a.is_err(), "sender must never receive its own signal_relay echo");
+    }
+
+    #[tokio::test]
+    async fn network_addresses_endpoint_returns_valid_candidates() {
+        let app = test_app().await;
+        let res = app
+            .oneshot(
+                Request::get("/v1/network/addresses")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["success"], true);
+        let candidates = v["data"]["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty());
+        assert!(v["data"]["default_origin"]
+            .as_str()
+            .unwrap()
+            .starts_with("http"));
     }
 }

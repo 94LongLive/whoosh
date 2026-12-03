@@ -19,6 +19,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/dist"
 cp "$ROOT_DIR/target/release/whoosh-desktop" "$APP_DIR/Contents/MacOS/whoosh-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/whoosh-desktop"
 cp -R "$ROOT_DIR/apps/desktop/dist/." "$APP_DIR/Contents/Resources/dist/"
+if [ -f "$ROOT_DIR/apps/desktop/src-tauri/icons/AppIcon.icns" ]; then
+  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,6 +34,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <string>whoosh!</string>
   <key>CFBundleExecutable</key>
   <string>whoosh-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>app.whoosh.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>

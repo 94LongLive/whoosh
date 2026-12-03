@@ -14,7 +14,8 @@ use tao::window::WindowBuilder;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon as TrayIconImage, TrayIconBuilder};
 use whoosh_core::{WhooshCoreNode, WhooshStore};
 use whoosh_hwlink::probe_physical_links;
@@ -65,19 +66,8 @@ fn wait_for_local_ui_server(addr: &str, timeout: Duration) {
 }
 
 fn create_brand_tray_icon() -> Option<TrayIconImage> {
-    // 16x16 rounded whoosh! #638CEB square RGBA icon
-    let mut rgba = Vec::with_capacity(16 * 16 * 4);
-    for y in 0..16 {
-        for x in 0..16 {
-            let corner = (x < 2 || x > 13) && (y < 2 || y > 13);
-            if corner {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                rgba.extend_from_slice(&[99, 140, 235, 255]);
-            }
-        }
-    }
-    TrayIconImage::from_rgba(rgba, 16, 16).ok()
+    let rgba = include_bytes!("../icons/tray-32x32.rgba").to_vec();
+    TrayIconImage::from_rgba(rgba, 32, 32).ok()
 }
 
 fn spawn_backend_threads() {
@@ -186,26 +176,242 @@ fn main() {
         .build(&window)
         .expect("build native wry WebView");
 
+    struct AppMenuBindings {
+        #[allow(dead_code)]
+        menu_bar: Option<Menu>,
+        close_win_id: Option<MenuId>,
+        quit_app_id: Option<MenuId>,
+        settings_id: Option<MenuId>,
+        send_files_id: Option<MenuId>,
+        qr_pairing_id: Option<MenuId>,
+        refresh_id: Option<MenuId>,
+        tab_home_id: Option<MenuId>,
+        tab_qr_id: Option<MenuId>,
+        tab_kvm_id: Option<MenuId>,
+        tab_hw_id: Option<MenuId>,
+    }
+
+    #[cfg(target_os = "macos")]
+    let app_menu_bindings = {
+        let menu_bar = Menu::new();
+
+        let settings_item = MenuItem::new(
+            "Settings…",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Comma)),
+        );
+        let quit_app_item = MenuItem::new(
+            "Quit whoosh!",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
+        );
+        let app_submenu = Submenu::with_items(
+            "whoosh!",
+            true,
+            &[
+                &PredefinedMenuItem::about(Some("About whoosh!"), None),
+                &PredefinedMenuItem::separator(),
+                &settings_item,
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(Some("Hide whoosh!")),
+                &PredefinedMenuItem::hide_others(Some("Hide Others")),
+                &PredefinedMenuItem::show_all(Some("Show All")),
+                &PredefinedMenuItem::separator(),
+                &quit_app_item,
+            ],
+        )
+        .expect("build macOS app submenu");
+
+        let send_files_item = MenuItem::new(
+            "Send Files…",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::KeyO)),
+        );
+        let qr_pairing_item = MenuItem::new(
+            "QR Pairing",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::KeyK)),
+        );
+        let refresh_item = MenuItem::new(
+            "Refresh",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::KeyR)),
+        );
+        let close_win_item = MenuItem::new(
+            "Close Window",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::KeyW)),
+        );
+        let file_submenu = Submenu::with_items(
+            "File",
+            true,
+            &[
+                &send_files_item,
+                &qr_pairing_item,
+                &refresh_item,
+                &PredefinedMenuItem::separator(),
+                &close_win_item,
+            ],
+        )
+        .expect("build macOS file submenu");
+
+        let edit_submenu = Submenu::with_items(
+            "Edit",
+            true,
+            &[
+                &PredefinedMenuItem::undo(None),
+                &PredefinedMenuItem::redo(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::cut(None),
+                &PredefinedMenuItem::copy(None),
+                &PredefinedMenuItem::paste(None),
+                &PredefinedMenuItem::select_all(None),
+            ],
+        )
+        .expect("build macOS edit submenu");
+
+        let tab_home_item = MenuItem::new(
+            "Transfer Home",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit1)),
+        );
+        let tab_qr_item = MenuItem::new(
+            "QR & WebRTC",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit2)),
+        );
+        let tab_kvm_item = MenuItem::new(
+            "KVM Relay",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit3)),
+        );
+        let tab_hw_item = MenuItem::new(
+            "USB / BLE Direct",
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit4)),
+        );
+        let nav_submenu = Submenu::with_items(
+            "Navigate",
+            true,
+            &[&tab_home_item, &tab_qr_item, &tab_kvm_item, &tab_hw_item],
+        )
+        .expect("build macOS navigate submenu");
+
+        let window_submenu = Submenu::with_items(
+            "Window",
+            true,
+            &[
+                &PredefinedMenuItem::minimize(None),
+                &PredefinedMenuItem::maximize(None),
+                &PredefinedMenuItem::fullscreen(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::bring_all_to_front(None),
+            ],
+        )
+        .expect("build macOS window submenu");
+
+        let _ = menu_bar.append_items(&[
+            &app_submenu,
+            &file_submenu,
+            &edit_submenu,
+            &nav_submenu,
+            &window_submenu,
+        ]);
+        menu_bar.init_for_nsapp();
+        window_submenu.set_as_windows_menu_for_nsapp();
+
+        AppMenuBindings {
+            menu_bar: Some(menu_bar),
+            close_win_id: Some(close_win_item.id().clone()),
+            quit_app_id: Some(quit_app_item.id().clone()),
+            settings_id: Some(settings_item.id().clone()),
+            send_files_id: Some(send_files_item.id().clone()),
+            qr_pairing_id: Some(qr_pairing_item.id().clone()),
+            refresh_id: Some(refresh_item.id().clone()),
+            tab_home_id: Some(tab_home_item.id().clone()),
+            tab_qr_id: Some(tab_qr_item.id().clone()),
+            tab_kvm_id: Some(tab_kvm_item.id().clone()),
+            tab_hw_id: Some(tab_hw_item.id().clone()),
+        }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let app_menu_bindings = AppMenuBindings {
+        menu_bar: None,
+        close_win_id: None,
+        quit_app_id: None,
+        settings_id: None,
+        send_files_id: None,
+        qr_pairing_id: None,
+        refresh_id: None,
+        tab_home_id: None,
+        tab_qr_id: None,
+        tab_kvm_id: None,
+        tab_hw_id: None,
+    };
+
+    let webview = _webview;
     let menu_rx = MenuEvent::receiver();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         while let Ok(menu_event) = menu_rx.try_recv() {
-            if menu_event.id == show_id {
+            let id = &menu_event.id;
+            if *id == show_id {
                 window.set_visible(true);
                 window.set_focus();
-            } else if menu_event.id == quit_id {
+            } else if *id == quit_id || app_menu_bindings.quit_app_id.as_ref() == Some(id) {
                 *control_flow = ControlFlow::Exit;
+            } else if app_menu_bindings.close_win_id.as_ref() == Some(id) {
+                window.set_visible(false);
+            } else {
+                let action = if app_menu_bindings.settings_id.as_ref() == Some(id) {
+                    Some("settings")
+                } else if app_menu_bindings.send_files_id.as_ref() == Some(id) {
+                    Some("pick-files")
+                } else if app_menu_bindings.qr_pairing_id.as_ref() == Some(id) {
+                    Some("tab-qr")
+                } else if app_menu_bindings.refresh_id.as_ref() == Some(id) {
+                    Some("refresh")
+                } else if app_menu_bindings.tab_home_id.as_ref() == Some(id) {
+                    Some("tab-home")
+                } else if app_menu_bindings.tab_qr_id.as_ref() == Some(id) {
+                    Some("tab-qr")
+                } else if app_menu_bindings.tab_kvm_id.as_ref() == Some(id) {
+                    Some("tab-kvm")
+                } else if app_menu_bindings.tab_hw_id.as_ref() == Some(id) {
+                    Some("tab-hw")
+                } else {
+                    None
+                };
+                if let Some(action) = action {
+                    window.set_visible(true);
+                    window.set_focus();
+                    let _ = webview.evaluate_script(&format!(
+                        "window.dispatchEvent(new CustomEvent('whoosh-shortcut', {{ detail: '{action}' }}));"
+                    ));
+                }
             }
         }
 
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                #[cfg(target_os = "macos")]
+                window.set_visible(false);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::Reopen { .. } => {
+                window.set_visible(true);
+                window.set_focus();
+            }
+            _ => {}
         }
     });
 }

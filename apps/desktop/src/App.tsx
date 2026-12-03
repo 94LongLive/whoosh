@@ -5,9 +5,24 @@ import { generateRoomKeyBase64Url, openSignalJson, sealSignalJson } from './cryp
 const API_BASE = 'http://127.0.0.1:8080/v1';
 const WS_URL = 'ws://127.0.0.1:8080/v1/ws';
 const DEFAULT_WEB_ORIGIN = 'http://127.0.0.1:5179';
+const QR_ORIGIN_STORAGE_KEY = 'whoosh.desktop.qr_origin';
 const CHUNK_SIZE = 256 * 1024;
 const HIGH_WATERMARK = 4 * 1024 * 1024;
 const LOW_WATERMARK = 1024 * 1024;
+
+interface OriginCandidate {
+  label: string;
+  origin: string;
+  host: string;
+  kind: 'lan' | 'public' | 'loopback';
+}
+
+function normalizeQrOrigin(raw: string, fallback: string = DEFAULT_WEB_ORIGIN): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return fallback;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `http://${trimmed}`;
+}
 
 interface Peer {
   peer_id: string;
@@ -138,6 +153,25 @@ export default function App() {
   const [usbActive, setUsbActive] = useState(false);
   const [qrUrl, setQrUrl] = useState('');
   const [pairingUrl, setPairingUrl] = useState('');
+  const [activeRoomId, setActiveRoomId] = useState('');
+  const [activeRoomKey, setActiveRoomKey] = useState('');
+  const [originCandidates, setOriginCandidates] = useState<OriginCandidate[]>([
+    {
+      label: '仅本机调试 · 127.0.0.1:5179',
+      origin: DEFAULT_WEB_ORIGIN,
+      host: '127.0.0.1',
+      kind: 'loopback',
+    },
+  ]);
+  const [selectedOrigin, setSelectedOrigin] = useState<string>(() => {
+    try {
+      return localStorage.getItem(QR_ORIGIN_STORAGE_KEY) || DEFAULT_WEB_ORIGIN;
+    } catch {
+      return DEFAULT_WEB_ORIGIN;
+    }
+  });
+  const [isCustomOrigin, setIsCustomOrigin] = useState<boolean>(false);
+  const [customOriginInput, setCustomOriginInput] = useState<string>('');
   const [externalUrl, setExternalUrl] = useState('');
   const [rtcState, setRtcState] = useState<'idle' | 'connecting' | 'connected'>('idle');
   const [rtcStatusLabel, setRtcStatusLabel] = useState('未连接 WebRTC');
@@ -156,6 +190,8 @@ export default function App() {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const isCreatorRef = useRef<boolean>(true);
+  const selectedOriginRef = useRef<string>(DEFAULT_WEB_ORIGIN);
+  const originInitializedRef = useRef<boolean>(false);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const rtcAcceptWaitersRef = useRef<Map<string, (accepted: boolean) => void>>(new Map());
   const rxBatchRef = useRef<{
@@ -175,12 +211,39 @@ export default function App() {
 
   const loadAll = async () => {
     try {
-      const [pRes, hRes, hwRes, kvmRes] = await Promise.all([
+      const [pRes, hRes, hwRes, kvmRes, netRes] = await Promise.all([
         fetch(`${API_BASE}/ipc/discovery.list_peers`).then((r) => r.json()),
         fetch(`${API_BASE}/ipc/cmd_get_transfer_history`).then((r) => r.json()),
         fetch(`${API_BASE}/ipc/hw.list_links`).then((r) => r.json()),
         fetch(`${API_BASE}/ipc/kvm.list`).then((r) => r.json()),
+        fetch(`${API_BASE}/network/addresses`).then((r) => r.json()).catch(() => ({ success: false })),
       ]);
+      if (netRes?.success && Array.isArray(netRes.data?.candidates) && netRes.data.candidates.length > 0) {
+        const list = netRes.data.candidates as OriginCandidate[];
+        setOriginCandidates(list);
+        if (!originInitializedRef.current) {
+          originInitializedRef.current = true;
+          let stored = '';
+          try {
+            stored = localStorage.getItem(QR_ORIGIN_STORAGE_KEY) || '';
+          } catch {
+            // ignore storage errors
+          }
+          if (stored) {
+            const matched = list.some((c) => c.origin === stored);
+            if (matched) {
+              setSelectedOrigin(stored);
+              setIsCustomOrigin(false);
+            } else {
+              setIsCustomOrigin(true);
+              setCustomOriginInput(stored);
+            }
+          } else if (netRes.data.default_origin) {
+            setSelectedOrigin(netRes.data.default_origin);
+            setIsCustomOrigin(false);
+          }
+        }
+      }
       if (pRes.success) {
         const nextPeers: Peer[] = pRes.data.peers || [];
         setPeers(nextPeers);
@@ -243,6 +306,12 @@ export default function App() {
     }
   };
 
+  const effectiveOrigin = normalizeQrOrigin(
+    isCustomOrigin ? customOriginInput : selectedOrigin,
+    DEFAULT_WEB_ORIGIN,
+  );
+  selectedOriginRef.current = effectiveOrigin;
+
   const cleanupWebRtc = () => {
     dcRef.current?.close();
     dcRef.current = null;
@@ -253,6 +322,46 @@ export default function App() {
     setRtcState('idle');
     setRtcStatusLabel('未连接 WebRTC');
   };
+
+  const stopQrListening = () => {
+    if (wsRef.current) {
+      wsRef.current.onclose = null;
+      wsRef.current.onerror = null;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    cleanupWebRtc();
+    setQrUrl('');
+    setPairingUrl('');
+    setActiveRoomId('');
+    setActiveRoomKey('');
+  };
+
+  useEffect(() => {
+    try {
+      const toSave = isCustomOrigin ? customOriginInput.trim() : selectedOrigin;
+      if (toSave) {
+        localStorage.setItem(QR_ORIGIN_STORAGE_KEY, normalizeQrOrigin(toSave));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [selectedOrigin, isCustomOrigin, customOriginInput]);
+
+  useEffect(() => {
+    if (!activeRoomId || !activeRoomKey) return;
+    let cancelled = false;
+    const nextLink = `${effectiveOrigin}/?r=${activeRoomId}#key=${activeRoomKey}`;
+    setPairingUrl(nextLink);
+    void QRCode.toDataURL(nextLink, { width: 200, margin: 1 }).then((qr) => {
+      if (!cancelled) {
+        setQrUrl(qr);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRoomId, activeRoomKey, effectiveOrigin]);
 
   useEffect(() => {
     void loadAll();
@@ -270,6 +379,105 @@ export default function App() {
     const fast = window.setInterval(() => void loadAll(), 220);
     return () => window.clearInterval(fast);
   }, [activeReceive?.source, activeReceive?.status]);
+
+  // Native macOS menu bar & global keyboard shortcuts
+  useEffect(() => {
+    const handleAction = (action: string) => {
+      switch (action) {
+        case 'settings':
+          setTab('settings');
+          break;
+        case 'pick-files':
+          stageFileRef.current?.click();
+          break;
+        case 'refresh':
+          void loadAll();
+          break;
+        case 'tab-home':
+          setTab('home');
+          break;
+        case 'tab-qr':
+          setTab('qr');
+          if (rtcState === 'idle' && !pairingUrl) {
+            void generateQr();
+          }
+          break;
+        case 'tab-kvm':
+          setTab('kvm');
+          break;
+        case 'tab-hw':
+          setTab('hw');
+          break;
+      }
+    };
+
+    const onNativeShortcut = (evt: Event) => {
+      const detail = (evt as CustomEvent<string>).detail;
+      if (detail) handleAction(detail);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (incomingPinModal) {
+          setIncomingPinModal(null);
+          return;
+        }
+        if (outgoingPairModal) {
+          setOutgoingPairModal(null);
+          return;
+        }
+        if (pendingTofu) {
+          setPendingTofu(null);
+          return;
+        }
+        if (pendingRtcOffer) {
+          setPendingRtcOffer(null);
+          return;
+        }
+        if (tab === 'settings' || tab === 'staging' || tab === 'receiving') {
+          setTab('home');
+        }
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === '1') {
+        e.preventDefault();
+        handleAction('tab-home');
+      } else if (key === '2') {
+        e.preventDefault();
+        handleAction('tab-qr');
+      } else if (key === '3') {
+        e.preventDefault();
+        handleAction('tab-kvm');
+      } else if (key === '4') {
+        e.preventDefault();
+        handleAction('tab-hw');
+      } else if (key === ',') {
+        e.preventDefault();
+        handleAction('settings');
+      } else if (key === 'o') {
+        e.preventDefault();
+        handleAction('pick-files');
+      } else if (key === 'k') {
+        e.preventDefault();
+        handleAction('tab-qr');
+      } else if (key === 'r') {
+        e.preventDefault();
+        handleAction('refresh');
+      }
+    };
+
+    window.addEventListener('whoosh-shortcut', onNativeShortcut);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('whoosh-shortcut', onNativeShortcut);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [tab, rtcState, pairingUrl, incomingPinModal, outgoingPairModal, pendingTofu, pendingRtcOffer]);
 
   const setupDataChannel = (dc: RTCDataChannel) => {
     dcRef.current = dc;
@@ -483,7 +691,9 @@ export default function App() {
         message?: string;
       };
       if (pkt.type === 'room_created' && pkt.room_id) {
-        const link = `${DEFAULT_WEB_ORIGIN}/?r=${pkt.room_id}#key=${secretKey}`;
+        setActiveRoomId(pkt.room_id);
+        setActiveRoomKey(secretKey);
+        const link = `${selectedOriginRef.current}/?r=${pkt.room_id}#key=${secretKey}`;
         setPairingUrl(link);
         const qr = await QRCode.toDataURL(link, { width: 200, margin: 1 });
         setQrUrl(qr);
@@ -852,7 +1062,19 @@ export default function App() {
                     : '蓝牙与 USB 离线直连'}
             </h1>
             <span className={`status-chip ${rtcState}`} data-testid="desk-rtc-status">
-              {rtcStatusLabel}
+              <span>{rtcStatusLabel}</span>
+              {rtcState !== 'idle' && (
+                <button
+                  type="button"
+                  className="chip-close-btn"
+                  data-testid="desk-rtc-close-btn"
+                  aria-label="关闭监听"
+                  title="关闭监听并断开房间"
+                  onClick={stopQrListening}
+                >
+                  ×
+                </button>
+              )}
             </span>
           </div>
         )}
@@ -927,7 +1149,23 @@ export default function App() {
           </div>
         </div>
       ) : (
-        toast && <div className="top-notify-bar">{toast}</div>
+        toast && (
+          <div
+            className="top-notify-bar"
+            data-testid="desk-toast-bar"
+            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}
+          >
+            <span>{toast}</span>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ padding: '4px 10px', fontSize: 12, background: 'rgba(255,255,255,0.85)' }}
+              onClick={() => setToast('')}
+            >
+              关闭
+            </button>
+          </div>
+        )
       )}
 
       {/* Requirement 1 Modal: Proactive TOFU 4-Digit PIN Verification */}
@@ -1398,6 +1636,50 @@ export default function App() {
                 </button>
               )}
               <div style={{ flex: 1 }}>
+                <div style={{ marginBottom: 10 }}>
+                  <label
+                    htmlFor="desk-origin-select"
+                    style={{ display: 'block', fontSize: 12, fontWeight: 700, color: 'var(--muted)', marginBottom: 4 }}
+                  >
+                    二维码地址（局域网 / 公网 IP）
+                  </label>
+                  <select
+                    id="desk-origin-select"
+                    className="desk-input"
+                    data-testid="desk-origin-select"
+                    value={isCustomOrigin ? '__custom__' : selectedOrigin}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '__custom__') {
+                        setIsCustomOrigin(true);
+                        if (!customOriginInput.trim()) {
+                          setCustomOriginInput(selectedOrigin || effectiveOrigin);
+                        }
+                      } else {
+                        setIsCustomOrigin(false);
+                        setSelectedOrigin(val);
+                      }
+                    }}
+                    style={{ padding: '8px 12px', fontSize: 13 }}
+                  >
+                    {originCandidates.map((c) => (
+                      <option key={`${c.kind}:${c.origin}`} value={c.origin}>
+                        {c.label}
+                      </option>
+                    ))}
+                    <option value="__custom__">自定义公网 IP / 域名…</option>
+                  </select>
+                  {isCustomOrigin && (
+                    <input
+                      className="desk-input"
+                      data-testid="desk-custom-origin-input"
+                      value={customOriginInput}
+                      onChange={(e) => setCustomOriginInput(e.target.value)}
+                      placeholder="例如 https://whoosh.example.com 或 http://公网IP:5179"
+                      style={{ marginTop: 6, padding: '8px 12px', fontSize: 13 }}
+                    />
+                  )}
+                </div>
                 {pairingUrl && (
                   <div
                     data-testid="desk-pairing-url"
@@ -1413,9 +1695,21 @@ export default function App() {
                     {pairingUrl}
                   </div>
                 )}
-                <button className="pill-btn" onClick={() => void generateQr()}>
-                  重新生成房间
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button className="pill-btn" onClick={() => void generateQr()}>
+                    重新生成房间
+                  </button>
+                  {qrUrl && (
+                    <button
+                      type="button"
+                      className="pill-btn danger"
+                      data-testid="desk-qr-stop-btn"
+                      onClick={stopQrListening}
+                    >
+                      关闭监听
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1425,7 +1719,7 @@ export default function App() {
               data-testid="desk-join-input"
               value={externalUrl}
               onChange={(e) => setExternalUrl(e.target.value)}
-              placeholder={`粘贴 ${DEFAULT_WEB_ORIGIN}/?r=...#key=...`}
+              placeholder={`粘贴 ${effectiveOrigin}/?r=...#key=...`}
               style={{ marginBottom: 10 }}
             />
             <button

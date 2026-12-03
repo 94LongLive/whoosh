@@ -56,15 +56,37 @@ function formatBytes(bytes: number): string {
 
 const NET_STORAGE_KEY = 'whoosh.web.net_config.v1';
 
+function defaultSignalWsUrl(): string {
+  if (typeof window === 'undefined') return 'ws://127.0.0.1:8080/v1/ws';
+  if (window.location.protocol === 'https:') {
+    return `wss://${window.location.host}/v1/ws`;
+  }
+  const host = window.location.hostname || '127.0.0.1';
+  return `ws://${host}:8080/v1/ws`;
+}
+
 function loadNetConfig(): NetConfig {
+  const dynamicWsUrl = defaultSignalWsUrl();
   try {
     const raw = localStorage.getItem(NET_STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as NetConfig;
+    if (raw) {
+      const parsed = JSON.parse(raw) as NetConfig;
+      const host = typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1';
+      if (
+        parsed.signal_wss_url === 'ws://127.0.0.1:8080/v1/ws' &&
+        host &&
+        host !== '127.0.0.1' &&
+        host !== 'localhost'
+      ) {
+        return { ...parsed, signal_wss_url: dynamicWsUrl };
+      }
+      return parsed;
+    }
   } catch {
     // ignore storage errors
   }
   return {
-    signal_wss_url: 'ws://127.0.0.1:8080/v1/ws',
+    signal_wss_url: dynamicWsUrl,
     stun_url: 'stun:stun.cloudflare.com:3478',
     custom_turn_url: '',
   };

@@ -29,3 +29,10 @@ node_modules/
 *.db
 *.sqlite
 *.sqlite3
+
+# Internal planning / prototype artifacts (keep public i18n READMEs)
+docs/*
+!docs/i18n/
+ui-prototype/
+design-system/
+contracts/
