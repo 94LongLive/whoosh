@@ -1,0 +1,51 @@
+name: Release Desktop (macOS & Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-macos:
+    name: Build macOS Universal/ARM64 Bundle
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build Desktop Frontend & macOS .app
+        run: |
+          cd apps/desktop && npm ci && npm run build && cd ../..
+          bash scripts/build-macos.sh
+          cd dist/macos && zip -r whoosh-macos-arm64.zip "whoosh!.app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whoosh-macos-arm64
+          path: dist/macos/whoosh-macos-arm64.zip
+
+  build-windows:
+    name: Build Windows x64 Portable Bundle
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build Desktop Frontend & Windows .exe
+        shell: pwsh
+        run: |
+          cd apps/desktop
+          npm ci
+          npm run build
+          cd ../..
+          ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whoosh-windows-x64
+          path: dist/windows/whoosh-windows-x64.zip

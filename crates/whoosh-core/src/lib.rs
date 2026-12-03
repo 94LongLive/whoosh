@@ -1,0 +1,375 @@
+pub mod identity;
+pub mod lan_p2p;
+pub mod store;
+
+use rand::RngCore;
+use whoosh_protocol::TransportKind;
+
+pub use identity::{default_inbox_dir, real_host_display_name, DeviceIdentity};
+pub use lan_p2p::{
+    beacon_from_mdns_properties, build_mdns_properties, derive_tofu_pin, format_speed_label,
+    LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView, WhooshCoreNode, MDNS_SERVICE_TYPE,
+};
+pub use store::{
+    now_millis, resolve_non_colliding_path, sanitize_filename, DesktopPrefs, PeerDevice,
+    ResumeCheckpoint, TransferRecord, WhooshStore,
+};
+
+/// Generate a 22-character URL-safe 128-bit+ CSPRNG room ID (`BR-101`).
+pub fn generate_room_id() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut entropy = [0u8; 22];
+    rand::rngs::OsRng.fill_bytes(&mut entropy);
+    entropy
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+pub fn is_valid_room_id(room_id: &str) -> bool {
+    let len = room_id.len();
+    (16..=64).contains(&len)
+        && room_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Select optimal transport channel according to `UsbDirect > LanQuic > WebRtcP2p > BleL2cap`.
+pub fn select_best_transport(available: &[TransportKind]) -> Option<TransportKind> {
+    available.iter().copied().min_by_key(|t| t.priority_rank())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use uuid::Uuid;
+    use whoosh_protocol::{TransferStatus, TrustLevel};
+
+    #[test]
+    fn store_has_zero_seed_data_and_generates_real_ed25519_identity() {
+        let store = WhooshStore::open(None).unwrap();
+        assert!(store.list_trusted_peers().unwrap().is_empty());
+        assert!(store.list_transfers().unwrap().is_empty());
+        let id = store.get_identity().unwrap();
+        assert!(id.peer_id.starts_with("peer_"));
+        assert!(id.fingerprint.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn room_id_csprng_and_pin_symmetry() {
+        let r1 = generate_room_id();
+        let r2 = generate_room_id();
+        assert_eq!(r1.len(), 22);
+        assert_ne!(r1, r2);
+        assert!(is_valid_room_id(&r1));
+
+        let p_ab = derive_tofu_pin(b"tls-export-xyz", b"pk-alice", b"pk-bob");
+        let p_ba = derive_tofu_pin(b"tls-export-xyz", b"pk-bob", b"pk-alice");
+        assert_eq!(p_ab, p_ba);
+    }
+
+    #[test]
+    fn safe_filename_and_collision_rename() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename(r"..\secret\photo.heic"), "photo.heic");
+
+        let tmp = std::env::temp_dir().join(format!("whoosh_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let first = resolve_non_colliding_path(&tmp, "report.pdf");
+        std::fs::write(&first, b"1").unwrap();
+        let second = resolve_non_colliding_path(&tmp, "../report.pdf");
+        assert_eq!(second.file_name().unwrap().to_str().unwrap(), "report (1).pdf");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_tcp_chunked_transfer_verifies_blake3_and_writes_disk() {
+        let tmp_inbox = std::env::temp_dir().join(format!("whoosh_inbox_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_inbox).unwrap();
+
+        let rx_store = Arc::new(WhooshStore::open(None).unwrap());
+        let mut rx_prefs = rx_store.get_prefs().unwrap();
+        rx_prefs.save_dir = tmp_inbox.to_string_lossy().to_string();
+        rx_store.save_prefs(&rx_prefs).unwrap();
+
+        let tx_store = Arc::new(WhooshStore::open(None).unwrap());
+        let tx_id = tx_store.get_identity().unwrap();
+
+        // Pre-trust sender in receiver store for silent receive path
+        rx_store
+            .upsert_trusted_peer(&PeerDevice {
+                peer_id: tx_id.peer_id.clone(),
+                display_name: "Sender Test".into(),
+                device_type: "desktop".into(),
+                fingerprint: tx_id.fingerprint.clone(),
+                transport: TransportKind::LanQuic,
+                trust_level: TrustLevel::TrustedPermanent,
+                network_hint: "trusted".into(),
+                online: true,
+                ip_addr: "127.0.0.1".into(),
+                tcp_port: 0,
+                http_port: 0,
+                accent_hex: "#C8D6FC".into(),
+                badge_hex: "#638CEB".into(),
+            })
+            .unwrap();
+
+        let rx_node = WhooshCoreNode::start(rx_store.clone(), 0, 0, false)
+            .await
+            .unwrap();
+        let tx_node = WhooshCoreNode::start(tx_store.clone(), 0, 0, false)
+            .await
+            .unwrap();
+
+        // > 512 KB payload to exercise multi-chunk 256 KB streaming + EOF
+        let payload = vec![0x5Au8; 640 * 1024];
+        let rx_addr: SocketAddr = format!("127.0.0.1:{}", rx_node.tcp_port).parse().unwrap();
+        let rx_id = rx_store.get_identity().unwrap();
+
+        let tx_rec = tx_node
+            .send_bytes_to_addr(rx_addr, &rx_id.peer_id, "Receiver Test", "real_payload.bin", &payload)
+            .await
+            .unwrap();
+        assert_eq!(tx_rec.status, TransferStatus::Completed);
+        assert_eq!(tx_rec.file_size_bytes, payload.len() as u64);
+
+        let rx_history = rx_store.list_transfers().unwrap();
+        assert_eq!(rx_history.len(), 1);
+        assert_eq!(rx_history[0].status, TransferStatus::Completed);
+        let saved_bytes = std::fs::read(rx_history[0].saved_path.as_ref().unwrap()).unwrap();
+        assert_eq!(saved_bytes, payload);
+
+        std::fs::remove_dir_all(&tmp_inbox).unwrap();
+    }
+
+    #[tokio::test]
+    async fn proactive_tofu_pair_and_multifile_batch_transfer() {
+        let tmp_inbox = std::env::temp_dir().join(format!("whoosh_batch_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_inbox).unwrap();
+
+        let rx_store = Arc::new(WhooshStore::open(None).unwrap());
+        let mut rx_prefs = rx_store.get_prefs().unwrap();
+        rx_prefs.save_dir = tmp_inbox.to_string_lossy().to_string();
+        rx_store.save_prefs(&rx_prefs).unwrap();
+
+        let tx_store = Arc::new(WhooshStore::open(None).unwrap());
+        let rx_node = WhooshCoreNode::start(rx_store.clone(), 0, 0, false).await.unwrap();
+        rx_node.require_accept_for_trusted.store(true, std::sync::atomic::Ordering::Relaxed);
+        let tx_node = WhooshCoreNode::start(tx_store.clone(), 0, 0, false).await.unwrap();
+
+        let rx_id = rx_store.get_identity().unwrap();
+        rx_node.store.get_prefs().unwrap();
+        tx_node.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: rx_id.peer_id.clone(),
+                display_name: "Rx Batch Phone".into(),
+                device_type: "mobile".into(),
+                fingerprint: rx_id.fingerprint.clone(),
+                tcp_port: rx_node.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        // 1. Proactive TOFU pairing (no files)
+        let pair_view = tx_node.start_pair_verification(&rx_id.peer_id).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let rx_pending = rx_node.list_pending_offers();
+        assert_eq!(rx_pending.len(), 1);
+        assert!(rx_pending[0].pair_only);
+        assert_eq!(rx_pending[0].pin_digits, pair_view.pin_digits);
+        assert!(rx_node.respond_to_offer(&rx_pending[0].offer_id, true, true));
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let out_pairs = tx_node.list_outgoing_pairs();
+        assert_eq!(out_pairs[0].status, "accepted");
+        assert!(rx_store.list_transfers().unwrap().is_empty());
+
+        // 2. Multi-file batch send requiring explicit receive confirm
+        let tx_node_clone = tx_node.clone();
+        let rx_peer_id = rx_id.peer_id.clone();
+        let rx_addr: SocketAddr = format!("127.0.0.1:{}", rx_node.tcp_port).parse().unwrap();
+        let send_task = tokio::spawn(async move {
+            tx_node_clone
+                .send_batch_bytes_to_addr(
+                    rx_addr,
+                    &rx_peer_id,
+                    "Rx Batch Phone",
+                    vec![
+                        ("alpha.txt".into(), b"hello-alpha".to_vec()),
+                        ("beta.bin".into(), vec![0x7Cu8; 300 * 1024]),
+                    ],
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let rx_offers = rx_node.list_pending_offers();
+        assert_eq!(rx_offers.len(), 1);
+        assert!(!rx_offers[0].pair_only);
+        assert!(rx_offers[0].already_trusted);
+        assert!(rx_node.respond_to_offer(&rx_offers[0].offer_id, true, true));
+
+        let sent = send_task.await.unwrap();
+        assert_eq!(sent.len(), 2);
+        let hist = rx_store.list_transfers().unwrap();
+        assert_eq!(hist.len(), 2);
+
+        std::fs::remove_dir_all(&tmp_inbox).unwrap();
+    }
+
+    #[test]
+    fn mdns_properties_roundtrip_builds_valid_beacon() {
+        let props = build_mdns_properties(
+            "peer_abc123",
+            "Mac Studio",
+            "desktop",
+            "sha256:deadbeef",
+            8080,
+            true,
+        );
+        let pkt = beacon_from_mdns_properties(&props, 53318).expect("valid beacon");
+        assert_eq!(pkt.proto, "whoosh-lan-v1");
+        assert_eq!(pkt.peer_id, "peer_abc123");
+        assert_eq!(pkt.display_name, "Mac Studio");
+        assert_eq!(pkt.device_type, "desktop");
+        assert_eq!(pkt.fingerprint, "sha256:deadbeef");
+        assert_eq!(pkt.tcp_port, 53318);
+        assert_eq!(pkt.http_port, 8080);
+        assert!(pkt.dnd_enabled);
+        assert_eq!(MDNS_SERVICE_TYPE, "_whoosh._tcp.local.");
+    }
+
+    #[tokio::test]
+    async fn tcp_transfer_resumes_from_checkpoint_after_interruption() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpStream;
+        use whoosh_protocol::{
+            FileChunkHeader, TransferDecisionPacket, TransferOfferFileItem, TransferOfferHeader,
+            CHUNK_SIZE_BYTES,
+        };
+
+        let tmp_inbox = std::env::temp_dir().join(format!("whoosh_resume_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_inbox).unwrap();
+
+        let rx_store = Arc::new(WhooshStore::open(None).unwrap());
+        let mut rx_prefs = rx_store.get_prefs().unwrap();
+        rx_prefs.save_dir = tmp_inbox.to_string_lossy().to_string();
+        rx_store.save_prefs(&rx_prefs).unwrap();
+
+        let tx_store = Arc::new(WhooshStore::open(None).unwrap());
+        let tx_id = tx_store.get_identity().unwrap();
+
+        rx_store
+            .upsert_trusted_peer(&PeerDevice {
+                peer_id: tx_id.peer_id.clone(),
+                display_name: "Resume Sender".into(),
+                device_type: "desktop".into(),
+                fingerprint: tx_id.fingerprint.clone(),
+                transport: TransportKind::LanQuic,
+                trust_level: TrustLevel::TrustedPermanent,
+                network_hint: "trusted".into(),
+                online: true,
+                ip_addr: "127.0.0.1".into(),
+                tcp_port: 0,
+                http_port: 0,
+                accent_hex: "#C8D6FC".into(),
+                badge_hex: "#638CEB".into(),
+            })
+            .unwrap();
+
+        let rx_node = WhooshCoreNode::start(rx_store.clone(), 0, 0, false).await.unwrap();
+        let tx_node = WhooshCoreNode::start(tx_store.clone(), 0, 0, false).await.unwrap();
+        let rx_addr: SocketAddr = format!("127.0.0.1:{}", rx_node.tcp_port).parse().unwrap();
+        let rx_id = rx_store.get_identity().unwrap();
+
+        let payload: Vec<u8> = (0..(3 * CHUNK_SIZE_BYTES))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let digest_hex = blake3::hash(&payload).to_hex().to_string();
+        let offer_id = format!("tx_resume_{}", Uuid::new_v4().simple());
+
+        // Phase 1: send offer + only the first 256 KB chunk, then drop connection before EOF
+        {
+            let stream = TcpStream::connect(rx_addr).await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let offer = TransferOfferHeader {
+                offer_id: offer_id.clone(),
+                sender_peer_id: tx_id.peer_id.clone(),
+                sender_name: "Resume Sender".into(),
+                sender_fingerprint: tx_id.fingerprint.clone(),
+                session_nonce: "nonce1".into(),
+                files: vec![TransferOfferFileItem {
+                    item_id: 1,
+                    file_name: "resume_big.bin".into(),
+                    size_bytes: payload.len() as u64,
+                    blake3_hex: Some(digest_hex),
+                }],
+                cipher_suite: None,
+            };
+            let mut line = serde_json::to_vec(&offer).unwrap();
+            line.push(b'\n');
+            write_half.write_all(&line).await.unwrap();
+            write_half.flush().await.unwrap();
+
+            let mut dec_line = String::new();
+            reader.read_line(&mut dec_line).await.unwrap();
+            let dec: TransferDecisionPacket = serde_json::from_str(&dec_line).unwrap();
+            assert!(dec.accepted);
+            assert!(dec.resume_offsets.is_empty());
+
+            let first_chunk = &payload[..CHUNK_SIZE_BYTES];
+            let hdr = FileChunkHeader {
+                reserved: [0, 0, 0, 1],
+                item_id: 1,
+                offset: 0,
+            };
+            let frame = hdr.encode_frame(first_chunk);
+            write_half
+                .write_all(&(frame.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            write_half.write_all(&frame).await.unwrap();
+            write_half.flush().await.unwrap();
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let cp = rx_store
+            .get_checkpoint(&offer_id, 1)
+            .unwrap()
+            .expect("resume checkpoint persisted");
+        assert_eq!(cp.received_bytes, CHUNK_SIZE_BYTES as u64);
+        assert!(rx_store.list_transfers().unwrap().is_empty());
+        assert!(!tmp_inbox.join("resume_big.bin").exists());
+
+        // Phase 2: resume with the same offer_id and verify remaining chunks complete cleanly
+        let recs = tx_node
+            .send_batch_bytes_with_offer_id(
+                rx_addr,
+                &rx_id.peer_id,
+                "Rx",
+                offer_id.clone(),
+                vec![("resume_big.bin".into(), payload.clone())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].status, TransferStatus::Completed);
+
+        let rx_history = rx_store.list_transfers().unwrap();
+        assert_eq!(rx_history.len(), 1);
+        assert_eq!(rx_history[0].status, TransferStatus::Completed);
+        let saved_bytes = std::fs::read(rx_history[0].saved_path.as_ref().unwrap()).unwrap();
+        assert_eq!(saved_bytes, payload);
+        assert!(rx_store.get_checkpoint(&offer_id, 1).unwrap().is_none());
+
+        std::fs::remove_dir_all(&tmp_inbox).unwrap();
+    }
+}

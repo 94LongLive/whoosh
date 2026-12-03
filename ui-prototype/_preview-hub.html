@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>whoosh! - 全端 18 页交互原型预览中心</title>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body {
+      font-family: 'Nunito Sans', 'PingFang SC', -apple-system, sans-serif;
+      background: #CDD9F8;
+      background-image: radial-gradient(rgba(99,140,235,0.22) 1.5px, transparent 1.5px);
+      background-size: 18px 18px;
+      color: #1E2438;
+      height: 100vh;
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      overflow: hidden;
+    }
+    aside {
+      background: rgba(255,255,255,0.92);
+      backdrop-filter: blur(20px);
+      padding: 20px 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      box-shadow: 8px 0 32px -12px rgba(30,36,56,0.12);
+    }
+    .brand { display:flex; align-items:center; gap:10px; padding:4px 8px; }
+    .brand-dot { width:32px; height:32px; border-radius:9999px; background:#638CEB; color:#fff; display:flex; align-items:center; justify-content:center; font-family:'Plus Jakarta Sans',sans-serif; font-weight:800; font-style:italic; }
+    .group-title { font-family:'Plus Jakarta Sans',sans-serif; font-size:11px; font-weight:800; color:#6E7790; text-transform:uppercase; letter-spacing:0.06em; padding:0 8px 6px; }
+    .nav-btn {
+      width:100%; text-align:left; border:none; background:transparent; border-radius:14px;
+      padding:10px 12px; cursor:pointer; font-family:inherit; font-size:13px; font-weight:700; color:#1E2438;
+      transition:background-color 150ms ease, color 150ms ease, transform 120ms ease;
+    }
+    .nav-btn:hover { background:#EEF2FD; }
+    .nav-btn.active { background:#638CEB; color:#FFFFFF; box-shadow:0 8px 18px -6px rgba(99,140,235,0.5); }
+    main { position:relative; height:100vh; }
+    iframe { width:100%; height:100%; border:none; display:block; }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <span class="brand-dot">w</span>
+      <div>
+        <div style="font-family:'Plus Jakarta Sans',sans-serif;font-size:17px;font-weight:800;font-style:italic;">whoosh!</div>
+        <div style="font-size:11px;color:#6E7790;font-weight:600;">全端 18 页交互原型导航</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="group-title">Mobile 移动端 (7 页)</div>
+      <button class="nav-btn active" onclick="openProto('mob-home.html', this)">1. 移动发现与传输主页</button>
+      <button class="nav-btn" onclick="openProto('mob-settings-history.html', this)">2. 传输历史与信任设置</button>
+      <button class="nav-btn" onclick="openProto('mob-qr-scan.html', this)">3. 全屏扫码连接相机</button>
+      <button class="nav-btn" onclick="openProto('mob-tofu-sheet.html', this)">4. 安全核对码接收弹窗</button>
+      <button class="nav-btn" onclick="openProto('mob-share-sheet.html', this)">5. 系统分享扩展直投</button>
+      <button class="nav-btn" onclick="openProto('mob-android-island.html', this)">6. Android 顶部悬浮岛</button>
+      <button class="nav-btn" onclick="openProto('mob-ios-island.html', this)">7. iOS 灵动岛实时活动</button>
+    </div>
+
+    <div>
+      <div class="group-title">Desktop 桌面端 (7 页)</div>
+      <button class="nav-btn" onclick="openProto('desk-home.html', this)">8. 桌面快传主窗口</button>
+      <button class="nav-btn" onclick="openProto('desk-qr-connect.html', this)">9. 桌面扫码跨网连接</button>
+      <button class="nav-btn" onclick="openProto('desk-kvm-relay.html', this)">10. 多屏拓扑与键鼠接力</button>
+      <button class="nav-btn" onclick="openProto('desk-hw-direct.html', this)">11. 蓝牙与 USB 硬件直连</button>
+      <button class="nav-btn" onclick="openProto('desk-settings.html', this)">12. 信任管理与常规设置</button>
+      <button class="nav-btn" onclick="openProto('desk-tofu-confirm.html', this)">13. 桌面安全核对确认窗</button>
+      <button class="nav-btn" onclick="openProto('desk-tray-popover.html', this)">14. 系统托盘与悬浮微窗</button>
+    </div>
+
+    <div>
+      <div class="group-title">Web 网页端 (4 页)</div>
+      <button class="nav-btn" onclick="openProto('web-index.html', this)">15. 扫码透传主工作台</button>
+      <button class="nav-btn" onclick="openProto('web-transfer-drawer.html', this)">16. 流式传输队列抽屉</button>
+      <button class="nav-btn" onclick="openProto('web-ice-diag.html', this)">17. 穿透超时诊断引导</button>
+      <button class="nav-btn" onclick="openProto('web-net-settings.html', this)">18. 自定义服务器设置</button>
+    </div>
+  </aside>
+
+  <main>
+    <iframe id="proto-frame" src="mob-home.html"></iframe>
+  </main>
+
+  <script>
+    function openProto(file, btn) {
+      document.querySelectorAll('.nav-btn').forEach(function(b) { b.classList.remove('active'); });
+      if (btn) btn.classList.add('active');
+      document.getElementById('proto-frame').src = file;
+    }
+  </script>
+</body>
+</html>

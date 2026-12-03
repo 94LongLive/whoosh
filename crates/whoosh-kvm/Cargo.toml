@@ -1,0 +1,12 @@
+[package]
+name = "whoosh-kvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+whoosh-protocol = { path = "../whoosh-protocol" }
+whoosh-core = { path = "../whoosh-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

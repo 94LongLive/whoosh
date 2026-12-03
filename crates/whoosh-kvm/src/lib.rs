@@ -1,0 +1,712 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
+use whoosh_core::real_host_display_name;
+use whoosh_protocol::{KvmDatagram, WhooshErrorCode};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenRect {
+    pub id: String,
+    pub label: String,
+    pub role: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub edge_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvmLayoutConfig {
+    pub master_enabled: bool,
+    pub clipboard_sync: bool,
+    pub edge_debounce_ms: u32,
+    pub panic_hotkey: String,
+    pub screens: Vec<ScreenRect>,
+}
+
+/// Validates KVM screen topology so two screens never overlap (`KVM_400`).
+pub fn validate_kvm_layout(screens: &[ScreenRect]) -> Result<(), WhooshErrorCode> {
+    if screens.is_empty() {
+        return Err(WhooshErrorCode::Kvm400ScreenOverlap);
+    }
+    for s in screens {
+        if s.width <= 0 || s.height <= 0 {
+            return Err(WhooshErrorCode::Kvm400ScreenOverlap);
+        }
+    }
+    for i in 0..screens.len() {
+        for j in (i + 1)..screens.len() {
+            let a = &screens[i];
+            let b = &screens[j];
+            let x_overlap = a.x < b.x + b.width && a.x + a.width > b.x;
+            let y_overlap = a.y < b.y + b.height && a.y + a.height > b.y;
+            if x_overlap && y_overlap {
+                return Err(WhooshErrorCode::Kvm400ScreenOverlap);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Query real attached local display configuration (with clean fallback to primary host display).
+pub fn probe_local_kvm_layout() -> KvmLayoutConfig {
+    let host = real_host_display_name();
+    let mut screens = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("system_profiler")
+        .args(["SPDisplaysDataType", "-json"])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(gpus) = v.get("SPDisplaysDataType").and_then(|g| g.as_array()) {
+                    let mut x_cursor = 0i32;
+                    let mut idx = 1usize;
+                    for gpu in gpus {
+                        if let Some(ndrv) = gpu.get("spdisplays_ndrvs").and_then(|d| d.as_array()) {
+                            for disp in ndrv {
+                                let name = disp
+                                    .get("_name")
+                                    .and_then(|n| n.as_str())
+                                    .unwrap_or("Display");
+                                let res = disp
+                                    .get("_spdisplays_resolution")
+                                    .and_then(|r| r.as_str())
+                                    .unwrap_or("2560 x 1440");
+                                let (w, h) = parse_resolution_pair(res);
+                                screens.push(ScreenRect {
+                                    id: format!("disp-{idx}"),
+                                    label: format!("{host} · {name}"),
+                                    role: if idx == 1 {
+                                        "controller".into()
+                                    } else {
+                                        "local_secondary".into()
+                                    },
+                                    x: x_cursor,
+                                    y: 0,
+                                    width: w,
+                                    height: h,
+                                    edge_hint: format!("{w} × {h} · 本机显示器"),
+                                });
+                                x_cursor += w;
+                                idx += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if screens.is_empty() {
+        screens.push(ScreenRect {
+            id: "disp-1".into(),
+            label: format!("{host} (主显示器)"),
+            role: "controller".into(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            edge_hint: "2560 × 1440 · 等待第二台已信任设备接入".into(),
+        });
+    }
+
+    KvmLayoutConfig {
+        master_enabled: false,
+        clipboard_sync: true,
+        edge_debounce_ms: 120,
+        panic_hotkey: "Ctrl+Alt+Shift+Esc".into(),
+        screens,
+    }
+}
+
+fn parse_resolution_pair(raw: &str) -> (i32, i32) {
+    let nums: Vec<i32> = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<i32>().ok())
+        .take(2)
+        .collect();
+    if nums.len() == 2 && nums[0] > 320 && nums[1] > 240 {
+        (nums[0], nums[1])
+    } else {
+        (2560, 1440)
+    }
+}
+
+/// Anti-accidental 120ms screen-edge cursor crossing state machine + panic release shortcut.
+#[derive(Debug, Default)]
+pub struct EdgeDwellTracker {
+    dwell_started_at: Option<Instant>,
+    active_screen_id: Option<String>,
+}
+
+impl EdgeDwellTracker {
+    pub fn on_edge_hit(&mut self, at_edge: bool, target_screen: &str, debounce_ms: u32) -> bool {
+        if !at_edge {
+            self.dwell_started_at = None;
+            return false;
+        }
+        let now = Instant::now();
+        match self.dwell_started_at {
+            None => {
+                self.dwell_started_at = Some(now);
+                false
+            }
+            Some(start) => {
+                if now.duration_since(start) >= Duration::from_millis(debounce_ms as u64) {
+                    self.active_screen_id = Some(target_screen.to_string());
+                    self.dwell_started_at = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn panic_release(&mut self) -> KvmDatagram {
+        self.dwell_started_at = None;
+        self.active_screen_id = None;
+        KvmDatagram {
+            kind: 0xFF,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        }
+    }
+}
+
+/// Sink abstraction for applying incoming 13-byte KVM HID datagrams on the controlled host.
+pub trait KvmInputSink: Send + Sync {
+    fn apply(&self, datagram: KvmDatagram) -> Result<(), String>;
+}
+
+/// Thread-safe recording sink used for verification, diagnostics, and telemetry inspection.
+#[derive(Debug, Default)]
+pub struct RecordingInputSink {
+    pub events: Mutex<Vec<KvmDatagram>>,
+}
+
+impl RecordingInputSink {
+    pub fn snapshot(&self) -> Vec<KvmDatagram> {
+        self.events.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl KvmInputSink for RecordingInputSink {
+    fn apply(&self, datagram: KvmDatagram) -> Result<(), String> {
+        let mut g = self
+            .events
+            .lock()
+            .map_err(|_| "recording sink lock poisoned".to_string())?;
+        g.push(datagram);
+        Ok(())
+    }
+}
+
+/// Cross-platform OS input dispatcher that records recent datagrams, handles `0xFF` panic release,
+/// and optionally injects native HID events (`CoreGraphics` on macOS, `SendInput` on Windows).
+#[derive(Debug, Default)]
+pub struct OsInputSink {
+    pub inject_os: bool,
+    pub panic_releases: AtomicU64,
+    pub total_applied: AtomicU64,
+}
+
+impl OsInputSink {
+    pub fn new(inject_os: bool) -> Self {
+        Self {
+            inject_os,
+            panic_releases: AtomicU64::new(0),
+            total_applied: AtomicU64::new(0),
+        }
+    }
+
+    fn dispatch_os(&self, datagram: KvmDatagram) -> Result<(), String> {
+        if !self.inject_os {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_hid::inject(datagram);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_hid::inject(datagram);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = datagram;
+        }
+        Ok(())
+    }
+}
+
+impl KvmInputSink for OsInputSink {
+    fn apply(&self, datagram: KvmDatagram) -> Result<(), String> {
+        self.total_applied.fetch_add(1, Ordering::Relaxed);
+        if datagram.kind == 0xFF {
+            self.panic_releases.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.dispatch_os(datagram)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_hid {
+    use std::ffi::c_void;
+    use whoosh_protocol::KvmDatagram;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+        fn CGEventCreateScrollWheelEvent(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+        ) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+
+    pub fn inject(dg: KvmDatagram) {
+        unsafe {
+            match dg.kind {
+                1 => {
+                    let cur_ev = CGEventCreate(std::ptr::null());
+                    if cur_ev.is_null() {
+                        return;
+                    }
+                    let mut pt = CGEventGetLocation(cur_ev);
+                    CFRelease(cur_ev);
+                    pt.x += dg.dx as f64;
+                    pt.y += dg.dy as f64;
+                    let move_ev = CGEventCreateMouseEvent(
+                        std::ptr::null(),
+                        K_CG_EVENT_MOUSE_MOVED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                    );
+                    if !move_ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
+                        CFRelease(move_ev);
+                    }
+                }
+                2 => {
+                    let scroll_ev = CGEventCreateScrollWheelEvent(
+                        std::ptr::null(),
+                        K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                        1,
+                        dg.wheel as i32,
+                    );
+                    if !scroll_ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, scroll_ev);
+                        CFRelease(scroll_ev);
+                    }
+                }
+                3 => {
+                    let down_ev = CGEventCreateKeyboardEvent(
+                        std::ptr::null(),
+                        (dg.keycode & 0xFFFF) as u16,
+                        true,
+                    );
+                    if !down_ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
+                        CFRelease(down_ev);
+                    }
+                    let up_ev = CGEventCreateKeyboardEvent(
+                        std::ptr::null(),
+                        (dg.keycode & 0xFFFF) as u16,
+                        false,
+                    );
+                    if !up_ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
+                        CFRelease(up_ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_hid {
+    use whoosh_protocol::KvmDatagram;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    union InputUnion {
+        mi: MouseInput,
+        ki: KeybdInput,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct Input {
+        r#type: u32,
+        u: InputUnion,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+
+    const INPUT_MOUSE: u32 = 0;
+    const INPUT_KEYBOARD: u32 = 1;
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+    pub fn inject(dg: KvmDatagram) {
+        unsafe {
+            match dg.kind {
+                1 => {
+                    let input = Input {
+                        r#type: INPUT_MOUSE,
+                        u: InputUnion {
+                            mi: MouseInput {
+                                dx: dg.dx as i32,
+                                dy: dg.dy as i32,
+                                mouse_data: 0,
+                                dw_flags: MOUSEEVENTF_MOVE,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    };
+                    SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+                }
+                2 => {
+                    let input = Input {
+                        r#type: INPUT_MOUSE,
+                        u: InputUnion {
+                            mi: MouseInput {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: dg.wheel as i32 as u32,
+                                dw_flags: MOUSEEVENTF_WHEEL,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    };
+                    SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+                }
+                3 => {
+                    let vk = (dg.keycode & 0xFFFF) as u16;
+                    let inputs = [
+                        Input {
+                            r#type: INPUT_KEYBOARD,
+                            u: InputUnion {
+                                ki: KeybdInput {
+                                    w_vk: vk,
+                                    w_scan: 0,
+                                    dw_flags: 0,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
+                            },
+                        },
+                        Input {
+                            r#type: INPUT_KEYBOARD,
+                            u: InputUnion {
+                                ki: KeybdInput {
+                                    w_vk: vk,
+                                    w_scan: 0,
+                                    dw_flags: KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
+                            },
+                        },
+                    ];
+                    SendInput(2, inputs.as_ptr(), std::mem::size_of::<Input>() as i32);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Low-latency UDP KVM relay receiver listening for 13-byte `KvmDatagram` packets.
+pub struct KvmRelayServer {
+    local_addr: SocketAddr,
+    received: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+}
+
+impl KvmRelayServer {
+    pub async fn bind(bind_addr: &str, sink: Arc<dyn KvmInputSink>) -> std::io::Result<Self> {
+        let sock = UdpSocket::bind(bind_addr).await?;
+        let local_addr = sock.local_addr()?;
+        let received = Arc::new(AtomicU64::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let rx_count = received.clone();
+        let rx_running = running.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while rx_running.load(Ordering::Relaxed) {
+                match tokio::time::timeout(Duration::from_millis(100), sock.recv_from(&mut buf)).await {
+                    Ok(Ok((len, _src))) => {
+                        if let Ok(dg) = KvmDatagram::decode(&buf[..len]) {
+                            if sink.apply(dg).is_ok() {
+                                rx_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => continue,
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            received,
+            running,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn received_count(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
+    pub fn shutdown(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for KvmRelayServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Low-latency UDP KVM sender pushing 13-byte HID datagrams to a controlled peer.
+pub struct KvmRelayClient {
+    socket: UdpSocket,
+    target_addr: SocketAddr,
+}
+
+impl KvmRelayClient {
+    pub async fn connect(target_addr: SocketAddr) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        Ok(Self {
+            socket,
+            target_addr,
+        })
+    }
+
+    pub async fn send_datagram(&self, dg: KvmDatagram) -> std::io::Result<usize> {
+        let raw = dg.encode();
+        self.socket.send_to(&raw, self.target_addr).await
+    }
+
+    pub async fn send_mouse_move(&self, dx: i16, dy: i16) -> std::io::Result<usize> {
+        self.send_datagram(KvmDatagram {
+            kind: 1,
+            dx,
+            dy,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .await
+    }
+
+    pub async fn send_wheel(&self, wheel: i16) -> std::io::Result<usize> {
+        self.send_datagram(KvmDatagram {
+            kind: 2,
+            dx: 0,
+            dy: 0,
+            wheel,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .await
+    }
+
+    pub async fn send_key(&self, keycode: u32, modifiers: u16) -> std::io::Result<usize> {
+        self.send_datagram(KvmDatagram {
+            kind: 3,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode,
+            modifiers,
+        })
+        .await
+    }
+
+    pub async fn send_panic_release(&self) -> std::io::Result<usize> {
+        self.send_datagram(KvmDatagram {
+            kind: 0xFF,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kvm_overlap_and_edge_dwell() {
+        let overlap = vec![
+            ScreenRect {
+                id: "a".into(),
+                label: "A".into(),
+                role: "controller".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                edge_hint: "".into(),
+            },
+            ScreenRect {
+                id: "b".into(),
+                label: "B".into(),
+                role: "controlled".into(),
+                x: 1800,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                edge_hint: "".into(),
+            },
+        ];
+        assert_eq!(
+            validate_kvm_layout(&overlap),
+            Err(WhooshErrorCode::Kvm400ScreenOverlap)
+        );
+
+        let mut tracker = EdgeDwellTracker::default();
+        assert!(!tracker.on_edge_hit(true, "disp-2", 10));
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(tracker.on_edge_hit(true, "disp-2", 10));
+        let panic = tracker.panic_release();
+        assert_eq!(panic.kind, 0xFF);
+    }
+
+    #[tokio::test]
+    async fn kvm_udp_relay_delivers_hid_datagrams_and_panic_release() {
+        let sink = Arc::new(RecordingInputSink::default());
+        let server = KvmRelayServer::bind("127.0.0.1:0", sink.clone())
+            .await
+            .unwrap();
+        let client = KvmRelayClient::connect(server.local_addr()).await.unwrap();
+
+        client.send_mouse_move(-24, 18).await.unwrap();
+        client.send_key(0x0041, 0x0002).await.unwrap();
+        client.send_panic_release().await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(server.received_count(), 3);
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind, 1);
+        assert_eq!(events[0].dx, -24);
+        assert_eq!(events[0].dy, 18);
+        assert_eq!(events[1].kind, 3);
+        assert_eq!(events[1].keycode, 0x0041);
+        assert_eq!(events[2].kind, 0xFF);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn os_input_sink_tracks_applied_and_panic_counts() {
+        let sink = OsInputSink::new(false);
+        sink.apply(KvmDatagram {
+            kind: 1,
+            dx: 10,
+            dy: -5,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .unwrap();
+        sink.apply(KvmDatagram {
+            kind: 0xFF,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(sink.total_applied.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.panic_releases.load(Ordering::Relaxed), 1);
+    }
+}

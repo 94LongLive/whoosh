@@ -1,0 +1,1396 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use whoosh_protocol::{
+    derive_transfer_aead_key, open_chunk_payload, seal_chunk_payload, FileChunkHeader,
+    LanBeaconPacket, TransferCompletePacket, TransferDecisionPacket, TransferOfferFileItem,
+    TransferOfferHeader, TransferStatus, TransportKind, TrustLevel, WhooshErrorCode,
+    CHUNK_SIZE_BYTES, CIPHER_CHACHA20_POLY1305, LAN_DISCOVERY_PORT,
+};
+
+use crate::store::{
+    now_millis, resolve_non_colliding_path, sanitize_filename, PeerDevice, ResumeCheckpoint,
+    TransferRecord, WhooshStore,
+};
+
+#[derive(Debug, Clone)]
+pub struct LiveDiscoveredPeer {
+    pub device: PeerDevice,
+    pub last_seen: Instant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingTofuOfferView {
+    pub offer_id: String,
+    pub sender_peer_id: String,
+    pub sender_name: String,
+    pub sender_fingerprint: String,
+    pub pin_digits: [String; 4],
+    pub files_summary: String,
+    pub total_bytes: u64,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub pair_only: bool,
+    #[serde(default)]
+    pub already_trusted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutgoingPairView {
+    pub offer_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub pin_digits: [String; 4],
+    pub status: String,
+    pub created_at_ms: i64,
+}
+
+pub struct PendingTofuEntry {
+    pub view: PendingTofuOfferView,
+    pub responder: oneshot::Sender<(bool, bool)>,
+}
+
+pub const MDNS_SERVICE_TYPE: &str = "_whoosh._tcp.local.";
+
+pub fn build_mdns_properties(
+    peer_id: &str,
+    display_name: &str,
+    device_type: &str,
+    fingerprint: &str,
+    http_port: u16,
+    dnd_enabled: bool,
+) -> HashMap<String, String> {
+    let mut props = HashMap::new();
+    props.insert("proto".into(), "whoosh-lan-v1".into());
+    props.insert("peer_id".into(), peer_id.to_string());
+    props.insert("name".into(), display_name.to_string());
+    props.insert("dtype".into(), device_type.to_string());
+    props.insert("fp".into(), fingerprint.to_string());
+    props.insert("http".into(), http_port.to_string());
+    props.insert("dnd".into(), if dnd_enabled { "1" } else { "0" }.into());
+    props
+}
+
+pub fn beacon_from_mdns_properties(
+    props: &HashMap<String, String>,
+    tcp_port: u16,
+) -> Option<LanBeaconPacket> {
+    let peer_id = props.get("peer_id")?.trim().to_string();
+    let fingerprint = props.get("fp")?.trim().to_string();
+    if peer_id.is_empty() || fingerprint.is_empty() {
+        return None;
+    }
+    let proto = props
+        .get("proto")
+        .cloned()
+        .unwrap_or_else(|| "whoosh-lan-v1".into());
+    if proto != "whoosh-lan-v1" {
+        return None;
+    }
+    let display_name = props
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| "Whoosh Node".into());
+    let device_type = props
+        .get("dtype")
+        .cloned()
+        .unwrap_or_else(|| "desktop".into());
+    let http_port = props
+        .get("http")
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let dnd_enabled = props
+        .get("dnd")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    Some(LanBeaconPacket {
+        proto,
+        peer_id,
+        display_name,
+        device_type,
+        fingerprint,
+        tcp_port,
+        http_port,
+        dnd_enabled,
+        sent_at_ms: now_millis(),
+    })
+}
+
+/// Derive symmetric 4-digit TOFU verification PIN aligned across Rust & Dart (`acc = (acc * 131 + b) % 10000`).
+pub fn derive_tofu_pin(tls_export: &[u8], pk_a: &[u8], pk_b: &[u8]) -> [String; 4] {
+    let (pk_min, pk_max) = if pk_a <= pk_b {
+        (pk_a, pk_b)
+    } else {
+        (pk_b, pk_a)
+    };
+    let mut acc: u32 = 0;
+    for &b in tls_export
+        .iter()
+        .chain(b"|".iter())
+        .chain(pk_min.iter())
+        .chain(b"|".iter())
+        .chain(pk_max.iter())
+    {
+        acc = (acc.wrapping_mul(131).wrapping_add(b as u32)) % 10_000;
+    }
+    let code = format!("{acc:04}");
+    let ch: Vec<String> = code.chars().map(|c| c.to_string()).collect();
+    [ch[0].clone(), ch[1].clone(), ch[2].clone(), ch[3].clone()]
+}
+
+pub fn bind_reusable_udp_socket(port: u16) -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_broadcast(true)?;
+    socket.set_nonblocking(true)?;
+    let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+    socket.bind(&addr.into())?;
+    let std_udp: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_udp)
+}
+
+pub fn format_speed_label(mbps: f64) -> String {
+    if mbps <= 0.005 {
+        "0.0 MB/s".to_string()
+    } else if mbps >= 10.0 {
+        format!("{mbps:.1} MB/s")
+    } else {
+        format!("{mbps:.2} MB/s")
+    }
+}
+
+pub struct WhooshCoreNode {
+    pub store: Arc<WhooshStore>,
+    pub live_peers: Arc<DashMap<String, LiveDiscoveredPeer>>,
+    pub pending_offers: Arc<DashMap<String, PendingTofuEntry>>,
+    pub outgoing_pairs: Arc<DashMap<String, OutgoingPairView>>,
+    pub active_transfer: Arc<DashMap<String, TransferRecord>>,
+    pub require_accept_for_trusted: AtomicBool,
+    pub tcp_port: u16,
+    pub http_port: u16,
+    pub peak_speed_mbps: Arc<std::sync::Mutex<f64>>,
+}
+
+impl WhooshCoreNode {
+    pub async fn start(
+        store: Arc<WhooshStore>,
+        http_port: u16,
+        preferred_tcp_port: u16,
+        enable_udp_discovery: bool,
+    ) -> Result<Arc<Self>, std::io::Error> {
+        let bind_addr = format!("0.0.0.0:{preferred_tcp_port}");
+        let listener = match TcpListener::bind(&bind_addr).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind("0.0.0.0:0").await?,
+        };
+        let tcp_port = listener.local_addr()?.port();
+
+        let node = Arc::new(Self {
+            store,
+            live_peers: Arc::new(DashMap::new()),
+            pending_offers: Arc::new(DashMap::new()),
+            outgoing_pairs: Arc::new(DashMap::new()),
+            active_transfer: Arc::new(DashMap::new()),
+            require_accept_for_trusted: AtomicBool::new(false),
+            tcp_port,
+            http_port,
+            peak_speed_mbps: Arc::new(std::sync::Mutex::new(0.0)),
+        });
+
+        let accept_node = node.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, addr)) => {
+                        let n = accept_node.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = n.handle_incoming_stream(stream, addr).await {
+                                debug!(%addr, error = %e, "incoming P2P transfer closed");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "TCP transfer accept error");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        });
+
+        if enable_udp_discovery {
+            node.spawn_udp_discovery();
+            node.spawn_mdns_discovery();
+        }
+
+        info!(tcp_port, http_port, "whoosh-core live P2P runtime started");
+        Ok(node)
+    }
+
+    fn spawn_mdns_discovery(self: &Arc<Self>) {
+        let daemon = match mdns_sd::ServiceDaemon::new() {
+            Ok(d) => d,
+            Err(e) => {
+                warn!(error = %e, "failed starting mDNS daemon; falling back to UDP discovery");
+                return;
+            }
+        };
+
+        let own_peer_id = match self.store.get_identity() {
+            Ok(id) => {
+                let prefs = self.store.get_prefs().ok();
+                let display_name = prefs
+                    .as_ref()
+                    .map(|p| p.device_name.as_str())
+                    .unwrap_or("Whoosh Node");
+                let dnd = prefs.as_ref().map(|p| p.dnd_enabled).unwrap_or(false);
+                let host_name = format!("{}.local.", id.peer_id);
+                let props = build_mdns_properties(
+                    &id.peer_id,
+                    display_name,
+                    "desktop",
+                    &id.fingerprint,
+                    self.http_port,
+                    dnd,
+                );
+                if let Ok(info) = mdns_sd::ServiceInfo::new(
+                    MDNS_SERVICE_TYPE,
+                    &id.peer_id,
+                    &host_name,
+                    "",
+                    self.tcp_port,
+                    props,
+                ) {
+                    let info = info.enable_addr_auto();
+                    if let Err(e) = daemon.register(info) {
+                        warn!(error = %e, "failed registering mDNS service");
+                    } else {
+                        info!(service_type = MDNS_SERVICE_TYPE, tcp_port = self.tcp_port, "mDNS service registered");
+                    }
+                }
+                id.peer_id
+            }
+            Err(_) => String::new(),
+        };
+
+        let rx = match daemon.browse(MDNS_SERVICE_TYPE) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "failed browsing mDNS service");
+                return;
+            }
+        };
+
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _keep_daemon_alive = daemon;
+            while let Ok(event) = rx.recv() {
+                if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                    let props: HashMap<String, String> = info
+                        .get_properties()
+                        .iter()
+                        .map(|p| (p.key().to_string(), p.val_str().to_string()))
+                        .collect();
+                    if let Some(pkt) = beacon_from_mdns_properties(&props, info.get_port()) {
+                        if pkt.peer_id != own_peer_id {
+                            let ipv4 = info
+                                .get_addresses_v4()
+                                .into_iter()
+                                .find(|ip| !ip.is_loopback())
+                                .or_else(|| info.get_addresses_v4().into_iter().next())
+                                .copied();
+                            if let Some(ip) = ipv4 {
+                                this.record_beacon(pkt, ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_udp_discovery(self: &Arc<Self>) {
+        let socket = match bind_reusable_udp_socket(LAN_DISCOVERY_PORT) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                warn!(error = %e, "failed binding UDP LAN discovery port 45888");
+                return;
+            }
+        };
+
+        let rx_sock = socket.clone();
+        let rx_node = self.clone();
+        tokio::spawn(async move {
+            let own_id = rx_node
+                .store
+                .get_identity()
+                .map(|i| i.peer_id)
+                .unwrap_or_default();
+            let mut buf = [0u8; 4096];
+            loop {
+                match rx_sock.recv_from(&mut buf).await {
+                    Ok((len, src_addr)) => {
+                        if let Ok(pkt) = serde_json::from_slice::<LanBeaconPacket>(&buf[..len]) {
+                            if pkt.proto == "whoosh-lan-v1" && pkt.peer_id != own_id {
+                                rx_node.record_beacon(pkt, src_addr.ip().to_string());
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                }
+            }
+        });
+
+        let tx_sock = socket;
+        let tx_node = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let targets = [
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, LAN_DISCOVERY_PORT)),
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, LAN_DISCOVERY_PORT)),
+            ];
+            loop {
+                ticker.tick().await;
+                let Ok(id) = tx_node.store.get_identity() else {
+                    continue;
+                };
+                let prefs = tx_node.store.get_prefs().ok();
+                let packet = LanBeaconPacket {
+                    proto: "whoosh-lan-v1".into(),
+                    peer_id: id.peer_id,
+                    display_name: prefs
+                        .as_ref()
+                        .map(|p| p.device_name.clone())
+                        .unwrap_or_else(|| "Whoosh Node".into()),
+                    device_type: "desktop".into(),
+                    fingerprint: id.fingerprint,
+                    tcp_port: tx_node.tcp_port,
+                    http_port: tx_node.http_port,
+                    dnd_enabled: prefs.map(|p| p.dnd_enabled).unwrap_or(false),
+                    sent_at_ms: now_millis(),
+                };
+                if let Ok(encoded) = serde_json::to_vec(&packet) {
+                    for target in targets {
+                        let _ = tx_sock.send_to(&encoded, target).await;
+                    }
+                }
+                // Evict stale offline peers (>12s silent)
+                let now = Instant::now();
+                let stale: Vec<String> = tx_node
+                    .live_peers
+                    .iter()
+                    .filter(|e| now.duration_since(e.value().last_seen) > Duration::from_secs(12))
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in stale {
+                    tx_node.live_peers.remove(&k);
+                }
+            }
+        });
+    }
+
+    pub fn record_beacon(&self, pkt: LanBeaconPacket, ip_addr: String) {
+        let trust = self
+            .live_peers
+            .get(&pkt.peer_id)
+            .map(|e| e.device.trust_level)
+            .filter(|t| *t == TrustLevel::VerifiedSession)
+            .or_else(|| self.store.get_peer_trust(&pkt.peer_id).ok().flatten())
+            .unwrap_or(TrustLevel::Unverified);
+        let (accent, badge, hint) = Self::styling_for_peer(&pkt.device_type, trust, &ip_addr);
+
+        let dev = PeerDevice {
+            peer_id: pkt.peer_id.clone(),
+            display_name: pkt.display_name,
+            device_type: pkt.device_type,
+            fingerprint: pkt.fingerprint,
+            transport: TransportKind::LanQuic,
+            trust_level: trust,
+            network_hint: hint,
+            online: true,
+            ip_addr,
+            tcp_port: pkt.tcp_port,
+            http_port: pkt.http_port,
+            accent_hex: accent,
+            badge_hex: badge,
+        };
+        self.live_peers.insert(
+            pkt.peer_id,
+            LiveDiscoveredPeer {
+                device: dev,
+                last_seen: Instant::now(),
+            },
+        );
+    }
+
+    fn styling_for_peer(device_type: &str, trust: TrustLevel, ip_addr: &str) -> (String, String, String) {
+        let is_mobile = device_type == "mobile";
+        let is_trusted = matches!(
+            trust,
+            TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession
+        );
+        let accent = if is_mobile {
+            "#F6BFD3".to_string()
+        } else if is_trusted {
+            "#C8D6FC".to_string()
+        } else {
+            "#F5DE83".to_string()
+        };
+        let badge = if is_mobile {
+            "#EC6E9B".to_string()
+        } else if is_trusted {
+            "#638CEB".to_string()
+        } else {
+            "#F59E0B".to_string()
+        };
+        let hint = match trust {
+            TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession => {
+                format!("已信任 · LAN {ip_addr}")
+            }
+            TrustLevel::Revoked => "已吊销信任".to_string(),
+            TrustLevel::Unverified => format!("LAN {ip_addr} · 需核对码"),
+        };
+        (accent, badge, hint)
+    }
+
+    fn mark_peer_trusted_internal(
+        &self,
+        peer_id: &str,
+        fallback_name: &str,
+        fallback_fp: &str,
+        trust_level: TrustLevel,
+    ) {
+        if let Some(mut entry) = self.live_peers.get_mut(peer_id) {
+            entry.device.trust_level = trust_level;
+            let (accent, badge, hint) =
+                Self::styling_for_peer(&entry.device.device_type, trust_level, &entry.device.ip_addr);
+            entry.device.accent_hex = accent;
+            entry.device.badge_hex = badge;
+            entry.device.network_hint = hint;
+            if trust_level == TrustLevel::TrustedPermanent {
+                let _ = self.store.upsert_trusted_peer(&entry.device);
+            }
+            return;
+        }
+        if trust_level == TrustLevel::TrustedPermanent {
+            let peer = PeerDevice {
+                peer_id: peer_id.to_string(),
+                display_name: fallback_name.to_string(),
+                device_type: "desktop".into(),
+                fingerprint: fallback_fp.to_string(),
+                transport: TransportKind::LanQuic,
+                trust_level: TrustLevel::TrustedPermanent,
+                network_hint: "已信任永久直连".into(),
+                online: true,
+                ip_addr: String::new(),
+                tcp_port: 0,
+                http_port: 0,
+                accent_hex: "#C8D6FC".into(),
+                badge_hex: "#638CEB".into(),
+            };
+            let _ = self.store.upsert_trusted_peer(&peer);
+        }
+    }
+
+    pub fn list_online_peers(&self) -> Vec<PeerDevice> {
+        self.live_peers
+            .iter()
+            .map(|e| {
+                let mut dev = e.value().device.clone();
+                if let Ok(Some(tl)) = self.store.get_peer_trust(&dev.peer_id) {
+                    dev.trust_level = tl;
+                    let (accent, badge, hint) =
+                        Self::styling_for_peer(&dev.device_type, tl, &dev.ip_addr);
+                    dev.accent_hex = accent;
+                    dev.badge_hex = badge;
+                    dev.network_hint = hint;
+                }
+                dev
+            })
+            .collect()
+    }
+
+    pub fn list_pending_offers(&self) -> Vec<PendingTofuOfferView> {
+        self.pending_offers
+            .iter()
+            .map(|e| e.value().view.clone())
+            .collect()
+    }
+
+    pub fn list_outgoing_pairs(&self) -> Vec<OutgoingPairView> {
+        self.outgoing_pairs
+            .iter()
+            .map(|e| e.value().clone())
+            .collect()
+    }
+
+    pub fn respond_to_offer(&self, offer_id: &str, accept: bool, trust_permanently: bool) -> bool {
+        if let Some((_, entry)) = self.pending_offers.remove(offer_id) {
+            if accept {
+                let level = if trust_permanently {
+                    TrustLevel::TrustedPermanent
+                } else {
+                    TrustLevel::VerifiedSession
+                };
+                self.mark_peer_trusted_internal(
+                    &entry.view.sender_peer_id,
+                    &entry.view.sender_name,
+                    &entry.view.sender_fingerprint,
+                    level,
+                );
+            }
+            let _ = entry.responder.send((accept, trust_permanently));
+            return true;
+        }
+        false
+    }
+
+    /// Initiate a proactive 4-digit TOFU verification handshake with no file transfer payload.
+    pub fn start_pair_verification(
+        self: &Arc<Self>,
+        target_peer_id: &str,
+    ) -> Result<OutgoingPairView, WhooshErrorCode> {
+        let online = self.list_online_peers();
+        let peer = online
+            .into_iter()
+            .find(|p| p.peer_id == target_peer_id || p.display_name == target_peer_id)
+            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+
+        let own_id = self.store.get_identity()?;
+        let prefs = self.store.get_prefs()?;
+        let offer_id = format!("pair_{}", Uuid::new_v4().simple());
+        let nonce = Uuid::new_v4().simple().to_string();
+        let pin = derive_tofu_pin(
+            nonce.as_bytes(),
+            own_id.fingerprint.as_bytes(),
+            peer.fingerprint.as_bytes(),
+        );
+        let view = OutgoingPairView {
+            offer_id: offer_id.clone(),
+            peer_id: peer.peer_id.clone(),
+            peer_name: peer.display_name.clone(),
+            pin_digits: pin,
+            status: "waiting".into(),
+            created_at_ms: now_millis(),
+        };
+        self.outgoing_pairs.insert(offer_id.clone(), view.clone());
+
+        if peer.tcp_port > 0 && !peer.ip_addr.is_empty() {
+            let target_addr_str = format!("{}:{}", peer.ip_addr, peer.tcp_port);
+            if let Ok(target_addr) = target_addr_str.parse::<SocketAddr>() {
+                let this = self.clone();
+                let offer_id_bg = offer_id.clone();
+                let peer_clone = peer.clone();
+                let offer = TransferOfferHeader {
+                    offer_id,
+                    sender_peer_id: own_id.peer_id,
+                    sender_name: prefs.device_name,
+                    sender_fingerprint: own_id.fingerprint,
+                    session_nonce: nonce,
+                    files: vec![],
+                    cipher_suite: None,
+                };
+                tokio::spawn(async move {
+                    let ok = match TcpStream::connect(target_addr).await {
+                        Ok(stream) => {
+                            let (read_half, mut write_half) = stream.into_split();
+                            let mut reader = BufReader::new(read_half);
+                            let mut line = serde_json::to_vec(&offer).unwrap_or_default();
+                            line.push(b'\n');
+                            if write_half.write_all(&line).await.is_ok()
+                                && write_half.flush().await.is_ok()
+                            {
+                                let mut dec_line = String::new();
+                                if reader.read_line(&mut dec_line).await.is_ok() {
+                                    serde_json::from_str::<TransferDecisionPacket>(&dec_line)
+                                        .map(|d| d.accepted)
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        Err(_) => false,
+                    };
+                    if ok {
+                        this.mark_peer_trusted_internal(
+                            &peer_clone.peer_id,
+                            &peer_clone.display_name,
+                            &peer_clone.fingerprint,
+                            TrustLevel::TrustedPermanent,
+                        );
+                    }
+                    if let Some(mut entry) = this.outgoing_pairs.get_mut(&offer_id_bg) {
+                        entry.status = if ok {
+                            "accepted".to_string()
+                        } else {
+                            "rejected".to_string()
+                        };
+                    }
+                });
+            }
+        }
+        Ok(view)
+    }
+
+    pub fn confirm_local_pair(&self, target_peer_id: &str) -> bool {
+        let online = self.list_online_peers();
+        let matched = online
+            .into_iter()
+            .find(|p| p.peer_id == target_peer_id || p.display_name == target_peer_id);
+        let Some(peer) = matched else {
+            return false;
+        };
+        self.mark_peer_trusted_internal(
+            &peer.peer_id,
+            &peer.display_name,
+            &peer.fingerprint,
+            TrustLevel::TrustedPermanent,
+        );
+        for mut pair in self.outgoing_pairs.iter_mut() {
+            if pair.peer_id == peer.peer_id && pair.status == "waiting" {
+                pair.status = "accepted".into();
+            }
+        }
+        true
+    }
+
+    pub fn measured_peak_speed_label(&self) -> String {
+        let peak = *self.peak_speed_mbps.lock().unwrap();
+        format_speed_label(peak)
+    }
+
+    fn update_peak_speed(&self, mbps: f64) {
+        let mut g = self.peak_speed_mbps.lock().unwrap();
+        if mbps > *g {
+            *g = mbps;
+        }
+    }
+
+    async fn handle_incoming_stream(
+        &self,
+        stream: TcpStream,
+        _addr: SocketAddr,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        if line.trim().is_empty() {
+            return Ok(());
+        }
+        let offer: TransferOfferHeader = serde_json::from_str(&line)?;
+        let own_id = self.store.get_identity().map_err(|e| e.as_str().to_string())?;
+        let pin = derive_tofu_pin(
+            offer.session_nonce.as_bytes(),
+            own_id.fingerprint.as_bytes(),
+            offer.sender_fingerprint.as_bytes(),
+        );
+        let prefs = self.store.get_prefs().map_err(|e| e.as_str().to_string())?;
+        let session_trusted = self
+            .live_peers
+            .get(&offer.sender_peer_id)
+            .map(|e| e.device.trust_level == TrustLevel::VerifiedSession)
+            .unwrap_or(false);
+        let store_trust = self
+            .store
+            .get_peer_trust(&offer.sender_peer_id)
+            .ok()
+            .flatten()
+            .unwrap_or(TrustLevel::Unverified);
+        let is_trusted = session_trusted
+            || matches!(
+                store_trust,
+                TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession
+            );
+
+        // Pure TOFU pairing handshake (no file payload)
+        if offer.files.is_empty() {
+            let accepted = if prefs.dnd_enabled && !is_trusted {
+                false
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let view = PendingTofuOfferView {
+                    offer_id: offer.offer_id.clone(),
+                    sender_peer_id: offer.sender_peer_id.clone(),
+                    sender_name: offer.sender_name.clone(),
+                    sender_fingerprint: offer.sender_fingerprint.clone(),
+                    pin_digits: pin.clone(),
+                    files_summary: "首次连接安全核对请求".into(),
+                    total_bytes: 0,
+                    created_at_ms: now_millis(),
+                    pair_only: true,
+                    already_trusted: is_trusted,
+                };
+                self.pending_offers.insert(
+                    offer.offer_id.clone(),
+                    PendingTofuEntry {
+                        view,
+                        responder: tx,
+                    },
+                );
+                match tokio::time::timeout(Duration::from_secs(60), rx).await {
+                    Ok(Ok((ok, _trust))) => ok,
+                    _ => {
+                        self.pending_offers.remove(&offer.offer_id);
+                        false
+                    }
+                }
+            };
+            let decision = TransferDecisionPacket {
+                offer_id: offer.offer_id,
+                accepted,
+                reason: if accepted { None } else { Some("rejected".into()) },
+                pin_code: Some(pin.join("")),
+                resume_offsets: vec![],
+                cipher_suite: None,
+                receiver_fingerprint: None,
+            };
+            let mut decision_line = serde_json::to_vec(&decision)?;
+            decision_line.push(b'\n');
+            write_half.write_all(&decision_line).await?;
+            write_half.flush().await?;
+            return Ok(());
+        }
+
+        let Some(first_file) = offer.files.first().cloned() else {
+            return Ok(());
+        };
+        let total_bytes: u64 = offer.files.iter().map(|f| f.size_bytes).sum();
+        let files_summary = if offer.files.len() == 1 {
+            format!("{} ({} B)", first_file.file_name, first_file.size_bytes)
+        } else {
+            format!("{} 等 {} 项文件", first_file.file_name, offer.files.len())
+        };
+
+        let need_prompt =
+            !is_trusted || self.require_accept_for_trusted.load(Ordering::Relaxed);
+        let accepted = if prefs.dnd_enabled && !is_trusted {
+            false
+        } else if !need_prompt {
+            true
+        } else {
+            let (tx, rx) = oneshot::channel();
+            let view = PendingTofuOfferView {
+                offer_id: offer.offer_id.clone(),
+                sender_peer_id: offer.sender_peer_id.clone(),
+                sender_name: offer.sender_name.clone(),
+                sender_fingerprint: offer.sender_fingerprint.clone(),
+                pin_digits: pin.clone(),
+                files_summary: files_summary.clone(),
+                total_bytes,
+                created_at_ms: now_millis(),
+                pair_only: false,
+                already_trusted: is_trusted,
+            };
+            self.pending_offers.insert(
+                offer.offer_id.clone(),
+                PendingTofuEntry {
+                    view,
+                    responder: tx,
+                },
+            );
+            match tokio::time::timeout(Duration::from_secs(60), rx).await {
+                Ok(Ok((ok, _trust))) => ok,
+                _ => {
+                    self.pending_offers.remove(&offer.offer_id);
+                    false
+                }
+            }
+        };
+
+        if !accepted {
+            let decision = TransferDecisionPacket {
+                offer_id: offer.offer_id.clone(),
+                accepted: false,
+                reason: Some("rejected".into()),
+                pin_code: Some(pin.join("")),
+                resume_offsets: vec![],
+                cipher_suite: None,
+                receiver_fingerprint: None,
+            };
+            let mut decision_line = serde_json::to_vec(&decision)?;
+            decision_line.push(b'\n');
+            write_half.write_all(&decision_line).await?;
+            write_half.flush().await?;
+            return Ok(());
+        }
+
+        struct IncomingItemState {
+            meta: TransferOfferFileItem,
+            safe_name: String,
+            temp_path: std::path::PathBuf,
+            out_file: tokio::fs::File,
+            hasher: blake3::Hasher,
+            written: u64,
+        }
+
+        let inbox_dir = Path::new(&prefs.save_dir);
+        let _ = std::fs::create_dir_all(inbox_dir);
+
+        let mut items: HashMap<u32, IncomingItemState> = HashMap::new();
+        let mut resume_offsets: Vec<(u32, u64)> = Vec::new();
+        for f in &offer.files {
+            let safe_name = sanitize_filename(&f.file_name);
+            let mut resumed_state: Option<IncomingItemState> = None;
+
+            if let Some(cp) = self
+                .store
+                .get_checkpoint(&offer.offer_id, f.item_id)
+                .ok()
+                .flatten()
+            {
+                let cp_path = std::path::PathBuf::from(&cp.temp_path);
+                if cp_path.exists() && cp.received_bytes > 0 && cp.received_bytes <= f.size_bytes {
+                    if let Ok(meta) = tokio::fs::metadata(&cp_path).await {
+                        if meta.len() >= cp.received_bytes {
+                            if let Ok(mut out_file) = tokio::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&cp_path)
+                                .await
+                            {
+                                out_file.set_len(cp.received_bytes).await?;
+                                out_file.seek(SeekFrom::Start(0)).await?;
+                                let mut hasher = blake3::Hasher::new();
+                                let mut remaining = cp.received_bytes;
+                                let mut buf = [0u8; 65536];
+                                while remaining > 0 {
+                                    let to_read = (remaining as usize).min(buf.len());
+                                    let n = out_file.read(&mut buf[..to_read]).await?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    hasher.update(&buf[..n]);
+                                    remaining -= n as u64;
+                                }
+                                if remaining == 0 {
+                                    out_file.seek(SeekFrom::Start(cp.received_bytes)).await?;
+                                    resume_offsets.push((f.item_id, cp.received_bytes));
+                                    resumed_state = Some(IncomingItemState {
+                                        meta: f.clone(),
+                                        safe_name: safe_name.clone(),
+                                        temp_path: cp_path,
+                                        out_file,
+                                        hasher,
+                                        written: cp.received_bytes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let state = match resumed_state {
+                Some(st) => st,
+                None => {
+                    let temp_path = inbox_dir.join(format!(
+                        ".{}.{}.{}.whooshpart",
+                        safe_name, offer.offer_id, f.item_id
+                    ));
+                    let out_file = tokio::fs::File::create(&temp_path).await?;
+                    IncomingItemState {
+                        meta: f.clone(),
+                        safe_name,
+                        temp_path,
+                        out_file,
+                        hasher: blake3::Hasher::new(),
+                        written: 0,
+                    }
+                }
+            };
+            items.insert(f.item_id, state);
+        }
+
+        let use_aead = offer.cipher_suite.as_deref() == Some(CIPHER_CHACHA20_POLY1305);
+        let aead_key = if use_aead {
+            Some(derive_transfer_aead_key(
+                &offer.session_nonce,
+                &own_id.fingerprint,
+                &offer.sender_fingerprint,
+            ))
+        } else {
+            None
+        };
+
+        let decision = TransferDecisionPacket {
+            offer_id: offer.offer_id.clone(),
+            accepted: true,
+            reason: None,
+            pin_code: Some(pin.join("")),
+            resume_offsets,
+            cipher_suite: if use_aead {
+                Some(CIPHER_CHACHA20_POLY1305.into())
+            } else {
+                None
+            },
+            receiver_fingerprint: if use_aead {
+                Some(own_id.fingerprint.clone())
+            } else {
+                None
+            },
+        };
+        let mut decision_line = serde_json::to_vec(&decision)?;
+        decision_line.push(b'\n');
+        write_half.write_all(&decision_line).await?;
+        write_half.flush().await?;
+
+        let mut total_written: u64 = items.values().map(|s| s.written).sum();
+        let mut session_written: u64 = 0;
+        let initial_pct = if total_bytes > 0 {
+            ((total_written * 100) / total_bytes).min(100) as u8
+        } else {
+            0
+        };
+
+        self.active_transfer.insert(
+            offer.offer_id.clone(),
+            TransferRecord {
+                transfer_id: offer.offer_id.clone(),
+                peer_id: offer.sender_peer_id.clone(),
+                peer_name: offer.sender_name.clone(),
+                direction: "receive".into(),
+                file_name: files_summary.clone(),
+                file_size_bytes: total_bytes,
+                status: TransferStatus::Transferring,
+                progress_pct: initial_pct,
+                speed_mbps: 0.0,
+                speed_label: "0.0 MB/s".into(),
+                saved_path: None,
+                blake3_hex: None,
+                created_at_ms: now_millis(),
+                received_bytes: total_written,
+            },
+        );
+
+        let started = Instant::now();
+        let mut eof_received = false;
+
+        loop {
+            let mut len_buf = [0u8; 4];
+            if reader.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let frame_len = u32::from_be_bytes(len_buf) as usize;
+            if frame_len == 0 {
+                eof_received = true;
+                break; // EOF sentinel
+            }
+            if frame_len < FileChunkHeader::HEADER_LEN || frame_len > CHUNK_SIZE_BYTES + 1024 {
+                return Err("invalid chunk frame length".into());
+            }
+            let mut frame = vec![0u8; frame_len];
+            reader.read_exact(&mut frame).await?;
+            let (hdr, raw_payload) = FileChunkHeader::decode_frame(&frame)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+            let decrypted_buf;
+            let payload: &[u8] = if let Some(ref key) = aead_key {
+                decrypted_buf = open_chunk_payload(key, hdr.item_id, hdr.offset, raw_payload)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                &decrypted_buf
+            } else {
+                raw_payload
+            };
+
+            let target_item_id = if items.contains_key(&hdr.item_id) {
+                Some(hdr.item_id)
+            } else {
+                items.keys().next().copied()
+            };
+            let active_name = if let Some(st) = target_item_id.and_then(|id| items.get_mut(&id)) {
+                st.out_file.write_all(payload).await?;
+                st.hasher.update(payload);
+                st.written += payload.len() as u64;
+                let _ = self.store.upsert_checkpoint(&ResumeCheckpoint {
+                    offer_id: offer.offer_id.clone(),
+                    item_id: st.meta.item_id,
+                    temp_path: st.temp_path.to_string_lossy().to_string(),
+                    received_bytes: st.written,
+                    updated_at_ms: now_millis(),
+                });
+                st.safe_name.clone()
+            } else {
+                first_file.file_name.clone()
+            };
+
+            total_written += payload.len() as u64;
+            session_written += payload.len() as u64;
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let mbps = (session_written as f64 / (1024.0 * 1024.0)) / secs;
+            let pct = if total_bytes > 0 {
+                ((total_written * 100) / total_bytes).min(100) as u8
+            } else {
+                100
+            };
+            self.active_transfer.insert(
+                offer.offer_id.clone(),
+                TransferRecord {
+                    transfer_id: offer.offer_id.clone(),
+                    peer_id: offer.sender_peer_id.clone(),
+                    peer_name: offer.sender_name.clone(),
+                    direction: "receive".into(),
+                    file_name: active_name,
+                    file_size_bytes: total_bytes,
+                    status: TransferStatus::Transferring,
+                    progress_pct: pct,
+                    speed_mbps: mbps,
+                    speed_label: format_speed_label(mbps),
+                    saved_path: None,
+                    blake3_hex: None,
+                    created_at_ms: now_millis(),
+                    received_bytes: total_written,
+                },
+            );
+        }
+
+        if !eof_received {
+            for st in items.values_mut() {
+                let _ = st.out_file.flush().await;
+            }
+            self.active_transfer.remove(&offer.offer_id);
+            return Ok(());
+        }
+
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (session_written as f64 / (1024.0 * 1024.0)) / elapsed;
+        self.update_peak_speed(speed_mbps);
+
+        let mut all_verified = true;
+        let mut last_digest = String::new();
+        let multi = items.len() > 1;
+        for f in &offer.files {
+            let Some(mut st) = items.remove(&f.item_id) else {
+                continue;
+            };
+            st.out_file.flush().await?;
+            drop(st.out_file);
+            let digest_hex = st.hasher.finalize().to_hex().to_string();
+            let size_ok = st.written == st.meta.size_bytes;
+            let verified = size_ok
+                && st
+                    .meta
+                    .blake3_hex
+                    .as_ref()
+                    .map(|expected| expected == &digest_hex)
+                    .unwrap_or(true);
+            all_verified &= verified;
+            last_digest = digest_hex.clone();
+
+            let final_path = resolve_non_colliding_path(inbox_dir, &st.safe_name);
+            tokio::fs::rename(&st.temp_path, &final_path).await?;
+            let _ = self.store.delete_checkpoint(&offer.offer_id, f.item_id);
+            let rec_id = if multi {
+                format!("{}_{}", offer.offer_id, f.item_id)
+            } else {
+                offer.offer_id.clone()
+            };
+            let rec = TransferRecord {
+                transfer_id: rec_id,
+                peer_id: offer.sender_peer_id.clone(),
+                peer_name: offer.sender_name.clone(),
+                direction: "receive".into(),
+                file_name: final_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&st.safe_name)
+                    .to_string(),
+                file_size_bytes: st.written,
+                status: if verified {
+                    TransferStatus::Completed
+                } else {
+                    TransferStatus::Failed
+                },
+                progress_pct: 100,
+                speed_mbps,
+                speed_label: format_speed_label(speed_mbps),
+                saved_path: Some(final_path.to_string_lossy().to_string()),
+                blake3_hex: Some(digest_hex),
+                created_at_ms: now_millis(),
+                received_bytes: st.written,
+            };
+            let _ = self.store.add_transfer(&rec);
+        }
+
+        self.active_transfer.remove(&offer.offer_id);
+
+        let complete = TransferCompletePacket {
+            offer_id: offer.offer_id,
+            verified: all_verified,
+            bytes_written: total_written,
+            blake3_hex: last_digest,
+        };
+        let mut ack_line = serde_json::to_vec(&complete)?;
+        ack_line.push(b'\n');
+        let _ = write_half.write_all(&ack_line).await;
+        let _ = write_half.flush().await;
+        Ok(())
+    }
+
+    /// Stream a real local file to a target peer over TCP in 256 KB frames with BLAKE3 digest.
+    pub async fn send_file_to_addr(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        file_path: &Path,
+    ) -> Result<TransferRecord, WhooshErrorCode> {
+        let data = tokio::fs::read(file_path)
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        let file_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("transfer.bin")
+            .to_string();
+        self.send_bytes_to_addr(target_addr, target_peer_id, target_peer_name, &file_name, &data)
+            .await
+    }
+
+    pub async fn send_bytes_to_addr(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<TransferRecord, WhooshErrorCode> {
+        let mut list = self
+            .send_batch_bytes_to_addr(
+                target_addr,
+                target_peer_id,
+                target_peer_name,
+                vec![(file_name.to_string(), bytes.to_vec())],
+            )
+            .await?;
+        list.pop().ok_or(WhooshErrorCode::Dsk500IoFailure)
+    }
+
+    pub async fn send_batch_bytes_to_addr(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        let offer_id = format!("tx_{}", Uuid::new_v4().simple());
+        self.send_batch_bytes_with_offer_id(
+            target_addr,
+            target_peer_id,
+            target_peer_name,
+            offer_id,
+            files,
+        )
+        .await
+    }
+
+    pub async fn send_batch_bytes_with_offer_id(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        offer_id: String,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let identity = self.store.get_identity()?;
+        let prefs = self.store.get_prefs()?;
+
+        let mut items = Vec::with_capacity(files.len());
+        let mut digests = Vec::with_capacity(files.len());
+        for (idx, (fname, data)) in files.iter().enumerate() {
+            let digest_hex = blake3::hash(data).to_hex().to_string();
+            digests.push(digest_hex.clone());
+            items.push(TransferOfferFileItem {
+                item_id: (idx + 1) as u32,
+                file_name: fname.clone(),
+                size_bytes: data.len() as u64,
+                blake3_hex: Some(digest_hex),
+            });
+        }
+
+        let offer = TransferOfferHeader {
+            offer_id: offer_id.clone(),
+            sender_peer_id: identity.peer_id,
+            sender_name: prefs.device_name,
+            sender_fingerprint: identity.fingerprint.clone(),
+            session_nonce: Uuid::new_v4().simple().to_string(),
+            files: items,
+            cipher_suite: Some(CIPHER_CHACHA20_POLY1305.into()),
+        };
+
+        let stream = TcpStream::connect(target_addr)
+            .await
+            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        let mut offer_line = serde_json::to_vec(&offer).map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        offer_line.push(b'\n');
+        write_half
+            .write_all(&offer_line)
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        write_half
+            .flush()
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+
+        let mut dec_line = String::new();
+        reader
+            .read_line(&mut dec_line)
+            .await
+            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        let decision: TransferDecisionPacket =
+            serde_json::from_str(&dec_line).map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        if !decision.accepted {
+            let mut rejected = Vec::new();
+            let multi = files.len() > 1;
+            for (idx, ((fname, data), digest_hex)) in files.iter().zip(digests.iter()).enumerate() {
+                let rej = TransferRecord {
+                    transfer_id: if multi {
+                        format!("{offer_id}_{}", idx + 1)
+                    } else {
+                        offer_id.clone()
+                    },
+                    peer_id: target_peer_id.to_string(),
+                    peer_name: target_peer_name.to_string(),
+                    direction: "send".into(),
+                    file_name: fname.clone(),
+                    file_size_bytes: data.len() as u64,
+                    status: TransferStatus::Rejected,
+                    progress_pct: 0,
+                    speed_mbps: 0.0,
+                    speed_label: "0.0 MB/s".into(),
+                    saved_path: None,
+                    blake3_hex: Some(digest_hex.clone()),
+                    created_at_ms: now_millis(),
+                    received_bytes: 0,
+                };
+                self.store.add_transfer(&rej)?;
+                rejected.push(rej);
+            }
+            return Ok(rejected);
+        }
+
+        let aead_key = if decision.cipher_suite.as_deref() == Some(CIPHER_CHACHA20_POLY1305) {
+            decision
+                .receiver_fingerprint
+                .as_ref()
+                .map(|rx_fp| {
+                    derive_transfer_aead_key(&offer.session_nonce, &identity.fingerprint, rx_fp)
+                })
+        } else {
+            None
+        };
+        let resume_map: HashMap<u32, u64> = decision.resume_offsets.into_iter().collect();
+
+        let started = Instant::now();
+        let mut total_sent: u64 = 0;
+        for (idx, (_, data)) in files.iter().enumerate() {
+            let item_id = (idx + 1) as u32;
+            let start_offset = resume_map
+                .get(&item_id)
+                .copied()
+                .unwrap_or(0)
+                .min(data.len() as u64);
+            let mut offset = start_offset;
+            for chunk in data[start_offset as usize..].chunks(CHUNK_SIZE_BYTES) {
+                let hdr = FileChunkHeader {
+                    reserved: [0, 0, 0, 1],
+                    item_id,
+                    offset,
+                };
+                let frame = if let Some(ref key) = aead_key {
+                    let sealed = seal_chunk_payload(key, item_id, offset, chunk)
+                        .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                    hdr.encode_frame(&sealed)
+                } else {
+                    hdr.encode_frame(chunk)
+                };
+                let len_prefix = (frame.len() as u32).to_be_bytes();
+                write_half
+                    .write_all(&len_prefix)
+                    .await
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                write_half
+                    .write_all(&frame)
+                    .await
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                offset += chunk.len() as u64;
+                total_sent += chunk.len() as u64;
+            }
+        }
+        // EOF sentinel (frame_len = 0)
+        write_half
+            .write_all(&0u32.to_be_bytes())
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        write_half
+            .flush()
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+
+        let mut ack_line = String::new();
+        let _ = reader.read_line(&mut ack_line).await;
+        let complete = serde_json::from_str::<TransferCompletePacket>(&ack_line).ok();
+
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (total_sent as f64 / (1024.0 * 1024.0)) / elapsed;
+        self.update_peak_speed(speed_mbps);
+
+        let verified = complete.as_ref().map(|c| c.verified).unwrap_or(true);
+        let multi = files.len() > 1;
+        let mut out = Vec::with_capacity(files.len());
+        for (idx, ((fname, data), digest_hex)) in files.iter().zip(digests.iter()).enumerate() {
+            let rec = TransferRecord {
+                transfer_id: if multi {
+                    format!("{offer_id}_{}", idx + 1)
+                } else {
+                    offer_id.clone()
+                },
+                peer_id: target_peer_id.to_string(),
+                peer_name: target_peer_name.to_string(),
+                direction: "send".into(),
+                file_name: fname.clone(),
+                file_size_bytes: data.len() as u64,
+                status: if verified {
+                    TransferStatus::Completed
+                } else {
+                    TransferStatus::Failed
+                },
+                progress_pct: 100,
+                speed_mbps,
+                speed_label: format_speed_label(speed_mbps),
+                saved_path: None,
+                blake3_hex: Some(digest_hex.clone()),
+                created_at_ms: now_millis(),
+                received_bytes: data.len() as u64,
+            };
+            self.store.add_transfer(&rec)?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+}

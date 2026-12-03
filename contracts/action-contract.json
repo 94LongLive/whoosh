@@ -1,0 +1,1591 @@
+[
+  {
+    "page": "desk-home.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "toggle-desk-dnd",
+    "type": "logic",
+    "component": "",
+    "states": "off,on"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "refresh-desk-mdns",
+    "type": "logic",
+    "component": "",
+    "states": "idle,scanning"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "open-tray-popover-preview",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "desk-home.html",
+    "action": "open-desk-settings",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "banner-choose-files",
+    "type": "logic",
+    "component": "",
+    "states": "default,selected"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "desk-select-peer",
+    "type": "logic",
+    "component": "",
+    "states": "default,selected,drop-hover"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "desk-select-peer-phone",
+    "type": "logic",
+    "component": "",
+    "states": "default,selected"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "desk-open-tofu-peer",
+    "type": "ui",
+    "component": "",
+    "states": "default,unverified"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "pause-desk-transfer",
+    "type": "logic",
+    "component": "",
+    "states": "active,paused"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "reveal-in-finder",
+    "type": "logic",
+    "component": "",
+    "states": "default,opened"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "desk-empty-qr",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "switch-tab-desk-home",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "switch-tab-desk-qr",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "desk-quick-send-fab",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "switch-tab-desk-kvm",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-home.html",
+    "action": "switch-tab-desk-hw",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "rescan-usb-ble-hw",
+    "type": "logic",
+    "component": "",
+    "states": "idle,probing"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "open-desk-settings",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "toggle-ble-discovery",
+    "type": "logic",
+    "component": "",
+    "states": "on,off"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "activate-usb-tunnel",
+    "type": "logic",
+    "component": "",
+    "states": "ready,active"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "view-usb-driver-guide",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "hw-empty-rescan",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "switch-tab-desk-home",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "switch-tab-desk-qr",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "desk-quick-send-fab",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "switch-tab-desk-kvm",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-hw-direct.html",
+    "action": "switch-tab-desk-hw",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "toggle-kvm-master",
+    "type": "logic",
+    "component": "",
+    "states": "on,off"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "identify-kvm-screens",
+    "type": "logic",
+    "component": "",
+    "states": "idle,pulsing"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "open-desk-settings",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "snap-kvm-screen-left",
+    "type": "logic",
+    "component": "",
+    "states": "aligned,dragging"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "snap-kvm-screen-right",
+    "type": "logic",
+    "component": "",
+    "states": "aligned,dragging"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "toggle-kvm-clipboard",
+    "type": "logic",
+    "component": "",
+    "states": "on,off"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "kvm-empty-home",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "switch-tab-desk-home",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "switch-tab-desk-qr",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "desk-quick-send-fab",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "switch-tab-desk-kvm",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-kvm-relay.html",
+    "action": "switch-tab-desk-hw",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "switch-qr-gen",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "switch-qr-join",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "open-desk-settings",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "copy-desk-qr-url",
+    "type": "logic",
+    "component": "",
+    "states": "default,copied"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "refresh-desk-qr",
+    "type": "logic",
+    "component": "",
+    "states": "ready,refreshing"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "input-external-pairing-url",
+    "type": "ui",
+    "component": "",
+    "states": "empty,valid"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "connect-external-url",
+    "type": "logic",
+    "component": "",
+    "states": "ready,connecting"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "desk-qr-empty-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "switch-tab-desk-home",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "switch-tab-desk-qr",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "desk-quick-send-fab",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "switch-tab-desk-kvm",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-qr-connect.html",
+    "action": "switch-tab-desk-hw",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "go-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "run-firewall-check",
+    "type": "logic",
+    "component": "",
+    "states": "idle,checking,ok"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "edit-desk-device-name",
+    "type": "logic",
+    "component": "",
+    "states": "default,edited"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "browse-desk-save-dir",
+    "type": "logic",
+    "component": "",
+    "states": "default,picked"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "toggle-desk-autostart",
+    "type": "logic",
+    "component": "",
+    "states": "on,off"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "revoke-desk-trusted-peer",
+    "type": "logic",
+    "component": "",
+    "states": "trusted,revoked"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "revoke-desk-trusted-mac",
+    "type": "logic",
+    "component": "",
+    "states": "trusted,revoked"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "desk-set-empty-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "desk-settings.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "close-desk-tofu",
+    "type": "ui",
+    "component": "",
+    "states": "open,closed"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "toggle-desk-trust-checkbox",
+    "type": "logic",
+    "component": "",
+    "states": "unchecked,checked"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "change-desk-save-dir",
+    "type": "ui",
+    "component": "",
+    "states": "default,changed"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "reject-desk-offer",
+    "type": "logic",
+    "component": "",
+    "states": "pending,rejected"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "accept-desk-offer",
+    "type": "logic",
+    "component": "",
+    "states": "pending,receiving"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "desk-tofu-empty-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "desk-tofu-confirm.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "close-tray-popover",
+    "type": "ui",
+    "component": "",
+    "states": "open,closed"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "tray-quick-send-mac",
+    "type": "logic",
+    "component": "",
+    "states": "idle,sending"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "tray-show-main-window",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "tray-open-inbox-folder",
+    "type": "logic",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "tray-safe-quit",
+    "type": "logic",
+    "component": "",
+    "states": "idle,confirming"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "tray-empty-main",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "desk-tray-popover.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "go-back",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "toggle-android-island-panel",
+    "type": "ui",
+    "component": "",
+    "states": "compact,expanded,dropping"
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "island-send-clipboard",
+    "type": "logic",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "island-send-screenshot",
+    "type": "logic",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "simulate-island-drop",
+    "type": "logic",
+    "component": "",
+    "states": "idle,dropping,done"
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "goto-island-settings",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "empty-goto-settings",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "mob-android-island.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "open-qr-scanner",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "search-peers-filter",
+    "type": "ui",
+    "component": "",
+    "states": "empty,typing"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "refresh-lan-peers",
+    "type": "logic",
+    "component": "",
+    "states": "idle,refreshing"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "select-peer-send",
+    "type": "logic",
+    "component": "peer-squircle-card",
+    "states": "default,selected,long-press"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "open-unverified-peer-tofu",
+    "type": "ui",
+    "component": "peer-squircle-card",
+    "states": "default,unverified"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "send-clipboard-banner",
+    "type": "logic",
+    "component": "",
+    "states": "ready,sending,sent"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "filter-quick-actions",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "send-clipboard-card",
+    "type": "logic",
+    "component": "quick-clipboard-card",
+    "states": "default,sending"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "open-media-picker",
+    "type": "logic",
+    "component": "quick-media-card",
+    "states": "default,streaming"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "open-file-picker",
+    "type": "logic",
+    "component": "quick-files-card",
+    "states": "default,streaming"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "open-default-target-settings",
+    "type": "ui",
+    "component": "default-target-anchor",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "open-share-sheet-preview",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-home.html",
+    "action": "open-ios-island-preview",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-home.html",
+    "action": "empty-open-qr",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "cancel-live-transfer",
+    "type": "logic",
+    "component": "",
+    "states": "active,cancelled"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "switch-tab-home",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "quick-send-fab",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-home.html",
+    "action": "switch-tab-history",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "go-back",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "toggle-ios-live-activity",
+    "type": "ui",
+    "component": "",
+    "states": "compact,expanded"
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "la-send-clipboard",
+    "type": "logic",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "la-open-main",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "la-back-home",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "empty-start-send",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "mob-ios-island.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "go-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "toggle-scanner-torch",
+    "type": "ui",
+    "component": "",
+    "states": "off,on"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "simulate-qr-lock",
+    "type": "logic",
+    "component": "",
+    "states": "scanning,locked"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "empty-back-home",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-qr-scan.html",
+    "action": "paste-pairing-url",
+    "type": "logic",
+    "component": "",
+    "states": "default,connecting"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "cycle-ui-skin",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "clear-mob-history",
+    "type": "logic",
+    "component": "",
+    "states": "default,cleared"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "switch-seg-history",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "switch-seg-settings",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "preview-received-file",
+    "type": "logic",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "delete-history-item",
+    "type": "logic",
+    "component": "",
+    "states": "default,deleted"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "preview-received-media",
+    "type": "logic",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "delete-history-media-item",
+    "type": "logic",
+    "component": "",
+    "states": "default,deleted"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "toggle-default-target-mode",
+    "type": "logic",
+    "component": "",
+    "states": "on,off"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "open-android-island-demo",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "revoke-trusted-peer",
+    "type": "logic",
+    "component": "",
+    "states": "trusted,revoked"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "empty-back-transfer",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "switch-tab-home",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "quick-send-fab",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-settings-history.html",
+    "action": "switch-tab-history",
+    "type": "ui",
+    "component": "",
+    "states": "active,inactive"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "cancel-share-sheet",
+    "type": "ui",
+    "component": "",
+    "states": "default,closing"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "share-send-to-peer",
+    "type": "logic",
+    "component": "",
+    "states": "ready,sending,done"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "share-send-to-peer-alt",
+    "type": "logic",
+    "component": "",
+    "states": "ready,sending,done"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "handoff-to-main-app",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "empty-open-main",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "mob-share-sheet.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "close-tofu-sheet",
+    "type": "ui",
+    "component": "",
+    "states": "open,closed"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "toggle-mob-trust-peer",
+    "type": "logic",
+    "component": "",
+    "states": "false,true"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "reject-incoming-offer",
+    "type": "logic",
+    "component": "",
+    "states": "default,rejected"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "accept-incoming-offer",
+    "type": "logic",
+    "component": "",
+    "states": "default,receiving"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "empty-tofu-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "mob-tofu-sheet.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-ice-diag.html",
+    "action": "close-ice-diag",
+    "type": "ui",
+    "component": "",
+    "states": "open,closed"
+  },
+  {
+    "page": "web-ice-diag.html",
+    "action": "retry-ice-gathering",
+    "type": "logic",
+    "component": "",
+    "states": "idle,retrying"
+  },
+  {
+    "page": "web-ice-diag.html",
+    "action": "jump-to-turn-settings",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-ice-diag.html",
+    "action": "diag-empty-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-ice-diag.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "web-ice-diag.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "web-ice-diag.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-index.html",
+    "action": "toggle-theme-lang",
+    "type": "ui",
+    "component": "",
+    "states": "periwinkle,tangerine,night"
+  },
+  {
+    "page": "web-index.html",
+    "action": "open-transfer-drawer",
+    "type": "ui",
+    "component": "",
+    "states": "closed,open"
+  },
+  {
+    "page": "web-index.html",
+    "action": "open-web-settings",
+    "type": "ui",
+    "component": "",
+    "states": "default,open"
+  },
+  {
+    "page": "web-index.html",
+    "action": "copy-pairing-url",
+    "type": "logic",
+    "component": "",
+    "states": "default,copied"
+  },
+  {
+    "page": "web-index.html",
+    "action": "refresh-room-qr",
+    "type": "logic",
+    "component": "",
+    "states": "ready,refreshing"
+  },
+  {
+    "page": "web-index.html",
+    "action": "toggle-anti-peek-lock",
+    "type": "ui",
+    "component": "",
+    "states": "unlocked,locked"
+  },
+  {
+    "page": "web-index.html",
+    "action": "disconnect-web-peer",
+    "type": "logic",
+    "component": "",
+    "states": "connected,disconnected"
+  },
+  {
+    "page": "web-index.html",
+    "action": "drop-or-pick-files",
+    "type": "logic",
+    "component": "",
+    "states": "idle,dragover"
+  },
+  {
+    "page": "web-index.html",
+    "action": "pick-web-files",
+    "type": "logic",
+    "component": "",
+    "states": "default,selected"
+  },
+  {
+    "page": "web-index.html",
+    "action": "pick-web-folder",
+    "type": "logic",
+    "component": "",
+    "states": "default,selected"
+  },
+  {
+    "page": "web-index.html",
+    "action": "input-web-quick-text",
+    "type": "ui",
+    "component": "",
+    "states": "empty,filled"
+  },
+  {
+    "page": "web-index.html",
+    "action": "send-web-text",
+    "type": "logic",
+    "component": "",
+    "states": "ready,sent"
+  },
+  {
+    "page": "web-index.html",
+    "action": "open-ice-diag-preview",
+    "type": "ui",
+    "component": "",
+    "states": ""
+  },
+  {
+    "page": "web-index.html",
+    "action": "empty-web-diag",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-index.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "web-index.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "web-index.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "close-web-net-settings",
+    "type": "ui",
+    "component": "",
+    "states": "open,closed"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "edit-wss-url",
+    "type": "ui",
+    "component": "",
+    "states": "valid,invalid"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "edit-stun-url",
+    "type": "ui",
+    "component": "",
+    "states": "valid,invalid"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "edit-turn-url",
+    "type": "ui",
+    "component": "",
+    "states": "empty,valid"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "reset-web-net-defaults",
+    "type": "logic",
+    "component": "",
+    "states": "default,reset"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "save-web-net-config",
+    "type": "logic",
+    "component": "",
+    "states": "ready,saved"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "net-empty-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "web-net-settings.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "clear-completed-queue",
+    "type": "logic",
+    "component": "",
+    "states": "default,cleared"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "collapse-queue-drawer",
+    "type": "ui",
+    "component": "",
+    "states": "open,closed"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "cancel-active-stream",
+    "type": "logic",
+    "component": "",
+    "states": "streaming,cancelled"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "reject-web-offer",
+    "type": "logic",
+    "component": "",
+    "states": "pending,rejected"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "pick-save-location-accept",
+    "type": "logic",
+    "component": "",
+    "states": "pending,writing"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "copy-received-web-text",
+    "type": "logic",
+    "component": "",
+    "states": "default,copied"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "queue-empty-back",
+    "type": "ui",
+    "component": "",
+    "states": "default,pressed"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "retry-action",
+    "type": "logic",
+    "component": "",
+    "states": "default,loading"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "grant-permission-action",
+    "type": "ui",
+    "component": "",
+    "states": "default,granted"
+  },
+  {
+    "page": "web-transfer-drawer.html",
+    "action": "offline-resume-send",
+    "type": "logic",
+    "component": "",
+    "states": "default,pressed"
+  }
+]
