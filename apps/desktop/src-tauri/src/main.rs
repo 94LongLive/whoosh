@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -183,6 +185,31 @@ fn main() {
     });
 
     let file_drag_active = Arc::new(AtomicBool::new(false));
+    let webview_cell: Rc<RefCell<Option<Rc<wry::WebView>>>> = Rc::new(RefCell::new(None));
+    let webview_for_drag = webview_cell.clone();
+
+    let emit_drag_to_webview = move |phase: &'static str, paths: Vec<String>, x: i32, y: i32| {
+        if let Some(wv) = webview_for_drag.borrow().as_ref() {
+            let detail = json!({
+                "phase": phase,
+                "paths": paths,
+                "x": x,
+                "y": y,
+            })
+            .to_string();
+            let _ = wv.evaluate_script(&format!(
+                "window.dispatchEvent(new CustomEvent('whoosh-file-drag', {{ detail: {detail} }}));"
+            ));
+        } else {
+            let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
+                phase,
+                paths,
+                x,
+                y,
+            });
+        }
+    };
+
     let _webview = WebViewBuilder::new()
         .with_url("http://127.0.0.1:14200")
         .with_devtools(cfg!(debug_assertions))
@@ -200,24 +227,14 @@ fn main() {
                     .into_iter()
                     .map(|p| p.to_string_lossy().to_string())
                     .collect();
-                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
-                    phase: "enter",
-                    paths: strs,
-                    x: position.0,
-                    y: position.1,
-                });
+                emit_drag_to_webview("enter", strs, position.0, position.1);
                 true
             }
             DragDropEvent::Over { position } => {
                 if !file_drag_active.load(Ordering::SeqCst) {
                     return false;
                 }
-                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
-                    phase: "over",
-                    paths: Vec::new(),
-                    x: position.0,
-                    y: position.1,
-                });
+                emit_drag_to_webview("over", Vec::new(), position.0, position.1);
                 true
             }
             DragDropEvent::Drop { paths, position } => {
@@ -229,30 +246,23 @@ fn main() {
                     .into_iter()
                     .map(|p| p.to_string_lossy().to_string())
                     .collect();
-                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
-                    phase: "drop",
-                    paths: strs,
-                    x: position.0,
-                    y: position.1,
-                });
+                emit_drag_to_webview("drop", strs, position.0, position.1);
                 true
             }
             DragDropEvent::Leave => {
                 if !file_drag_active.swap(false, Ordering::SeqCst) {
                     return false;
                 }
-                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
-                    phase: "leave",
-                    paths: Vec::new(),
-                    x: 0,
-                    y: 0,
-                });
+                emit_drag_to_webview("leave", Vec::new(), 0, 0);
                 true
             }
             _ => false,
         })
         .build(&window)
         .expect("build native wry WebView");
+
+    let webview = Rc::new(_webview);
+    *webview_cell.borrow_mut() = Some(webview.clone());
 
     struct AppMenuBindings {
         #[allow(dead_code)]
@@ -428,7 +438,6 @@ fn main() {
         tab_hw_id: None,
     };
 
-    let webview = _webview;
     let menu_rx = MenuEvent::receiver();
 
     event_loop.run(move |event, _, control_flow| {

@@ -381,6 +381,19 @@ impl WhooshStore {
         Ok(affected > 0)
     }
 
+    pub fn delete_trusted_peer(&self, peer_id: &str) -> Result<bool, WhooshErrorCode> {
+        let affected = {
+            let conn = self.conn.lock().map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            conn.execute(
+                "DELETE FROM trusted_peers WHERE peer_id = ?1",
+                params![peer_id],
+            )
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?
+        };
+        let _ = self.set_peer_remark(peer_id, "");
+        Ok(affected > 0)
+    }
+
     pub fn list_transfers(&self) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
         let conn = self.conn.lock().map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
         let mut stmt = conn

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
@@ -264,6 +264,7 @@ pub struct WhooshCoreNode {
     pub outgoing_pairs: Arc<DashMap<String, OutgoingPairView>>,
     pub active_transfer: Arc<DashMap<String, TransferRecord>>,
     pub active_send_streams: Arc<DashMap<String, Arc<tokio::sync::Mutex<ActiveLanSendStream>>>>,
+    pub aborted_transfers: Arc<DashSet<String>>,
     pub usb_tx_channels: Arc<DashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>,
     pub qr_room_keys: Arc<DashMap<String, String>>,
     pub require_accept_for_trusted: AtomicBool,
@@ -375,6 +376,7 @@ impl WhooshCoreNode {
             outgoing_pairs: Arc::new(DashMap::new()),
             active_transfer: Arc::new(DashMap::new()),
             active_send_streams: Arc::new(DashMap::new()),
+            aborted_transfers: Arc::new(DashSet::new()),
             usb_tx_channels: Arc::new(DashMap::new()),
             qr_room_keys: Arc::new(DashMap::new()),
             require_accept_for_trusted: AtomicBool::new(false),
@@ -673,25 +675,19 @@ impl WhooshCoreNode {
         self.insert_peer_internal(pkt, ip_addr, true, TransportKind::UsbDirect, true);
     }
 
-    pub fn set_peer_session_trusted(
-        &self,
-        peer_id: &str,
-        fallback_name: &str,
-        fallback_fp: &str,
-    ) {
-        let store_trust = self.store.get_peer_trust(peer_id).ok().flatten();
-        if matches!(
-            store_trust,
-            Some(TrustLevel::TrustedPermanent | TrustLevel::Revoked)
-        ) {
-            return;
+    pub fn delete_peer_record(&self, peer_id: &str) -> Result<bool, WhooshErrorCode> {
+        let deleted = self.store.delete_trusted_peer(peer_id)?;
+        let _ = self.set_kvm_peer_trusted(peer_id, false);
+        self.peer_errors.remove(peer_id);
+        let is_usb_active = self
+            .live_peers
+            .get(peer_id)
+            .map(|e| e.device.transport == TransportKind::UsbDirect)
+            .unwrap_or(false);
+        if !is_usb_active {
+            self.live_peers.remove(peer_id);
         }
-        self.mark_peer_trusted_internal(
-            peer_id,
-            fallback_name,
-            fallback_fp,
-            TrustLevel::VerifiedSession,
-        );
+        Ok(deleted)
     }
 
     fn insert_peer_internal(
@@ -1259,9 +1255,6 @@ impl WhooshCoreNode {
                     self.record_usb_peer(pkt, peer_ip.clone());
                 } else {
                     self.record_direct_peer(pkt, peer_ip.clone());
-                    if qr_verified {
-                        self.set_peer_session_trusted(&peer_id, &display_name, &fingerprint);
-                    }
                 }
 
                 let own_name = self
@@ -1561,13 +1554,43 @@ impl WhooshCoreNode {
                     responder: tx,
                 },
             );
-            match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                Ok(Ok((ok, _trust))) => ok,
-                _ => {
+            tokio::pin!(rx);
+            let deadline = tokio::time::sleep(Duration::from_secs(60));
+            tokio::pin!(deadline);
+            let mut sender_aborted_while_waiting = false;
+            let accepted = tokio::select! {
+                res = &mut rx => match res {
+                    Ok((ok, _trust)) => ok,
+                    Err(_) => {
+                        self.pending_offers.remove(&offer.offer_id);
+                        false
+                    }
+                },
+                _ = &mut deadline => {
                     self.pending_offers.remove(&offer.offer_id);
                     false
                 }
+                peek = reader.fill_buf() => {
+                    if peek.map(|b| b.is_empty()).unwrap_or(true) {
+                        self.pending_offers.remove(&offer.offer_id);
+                        sender_aborted_while_waiting = true;
+                        false
+                    } else {
+                        tokio::select! {
+                            res = &mut rx => matches!(res, Ok((true, _))),
+                            _ = &mut deadline => {
+                                self.pending_offers.remove(&offer.offer_id);
+                                false
+                            }
+                        }
+                    }
+                }
+            };
+            if sender_aborted_while_waiting {
+                self.push_system_alert(format!("来自 {} 的文件传输请求已取消", offer.sender_name));
+                return Ok(());
             }
+            accepted
         };
 
         if !accepted {
@@ -1728,8 +1751,48 @@ impl WhooshCoreNode {
         };
         let mut decision_line = serde_json::to_vec(&decision)?;
         decision_line.push(b'\n');
-        write_half.write_all(&decision_line).await?;
-        write_half.flush().await?;
+        if let Err(err) = write_half.write_all(&decision_line).await {
+            let failed_rec = TransferRecord {
+                transfer_id: offer.offer_id.clone(),
+                peer_id: offer.sender_peer_id.clone(),
+                peer_name: offer.sender_name.clone(),
+                direction: "receive".into(),
+                file_name: files_summary.clone(),
+                file_size_bytes: total_bytes,
+                status: TransferStatus::Failed,
+                progress_pct: 0,
+                speed_mbps: 0.0,
+                speed_label: "传输已中断".into(),
+                saved_path: None,
+                blake3_hex: None,
+                created_at_ms: now_millis(),
+                received_bytes: 0,
+            };
+            let _ = self.store.add_transfer(&failed_rec);
+            self.push_system_alert(format!("来自 {} 的文件接收已中断", offer.sender_name));
+            return Err(err.into());
+        }
+        if let Err(err) = write_half.flush().await {
+            let failed_rec = TransferRecord {
+                transfer_id: offer.offer_id.clone(),
+                peer_id: offer.sender_peer_id.clone(),
+                peer_name: offer.sender_name.clone(),
+                direction: "receive".into(),
+                file_name: files_summary.clone(),
+                file_size_bytes: total_bytes,
+                status: TransferStatus::Failed,
+                progress_pct: 0,
+                speed_mbps: 0.0,
+                speed_label: "传输已中断".into(),
+                saved_path: None,
+                blake3_hex: None,
+                created_at_ms: now_millis(),
+                received_bytes: 0,
+            };
+            let _ = self.store.add_transfer(&failed_rec);
+            self.push_system_alert(format!("来自 {} 的文件接收已中断", offer.sender_name));
+            return Err(err.into());
+        }
 
         let mut total_written: u64 = items.values().map(|s| s.written).sum();
         let mut session_written: u64 = 0;
@@ -1764,9 +1827,15 @@ impl WhooshCoreNode {
         let mut eof_received = false;
 
         loop {
-            let mut len_buf = [0u8; 4];
-            if reader.read_exact(&mut len_buf).await.is_err() {
+            if self.aborted_transfers.remove(&offer.offer_id).is_some() {
                 break;
+            }
+            let mut len_buf = [0u8; 4];
+            match tokio::time::timeout(Duration::from_secs(12), reader.read_exact(&mut len_buf))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                _ => break,
             }
             let frame_len = u32::from_be_bytes(len_buf) as usize;
             if frame_len == 0 {
@@ -1774,17 +1843,25 @@ impl WhooshCoreNode {
                 break; // EOF sentinel
             }
             if frame_len < FileChunkHeader::HEADER_LEN || frame_len > CHUNK_SIZE_BYTES + 1024 {
-                return Err("invalid chunk frame length".into());
+                break;
             }
             let mut frame = vec![0u8; frame_len];
-            reader.read_exact(&mut frame).await?;
-            let (hdr, raw_payload) = FileChunkHeader::decode_frame(&frame)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            match tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut frame)).await
+            {
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+            let Ok((hdr, raw_payload)) = FileChunkHeader::decode_frame(&frame) else {
+                break;
+            };
 
             let decrypted_buf;
             let payload: &[u8] = if let Some(ref key) = aead_key {
-                decrypted_buf = open_chunk_payload(key, hdr.item_id, hdr.offset, raw_payload)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let Ok(plain) = open_chunk_payload(key, hdr.item_id, hdr.offset, raw_payload)
+                else {
+                    break;
+                };
+                decrypted_buf = plain;
                 &decrypted_buf
             } else {
                 raw_payload
@@ -1795,21 +1872,28 @@ impl WhooshCoreNode {
             } else {
                 items.keys().next().copied()
             };
+            let mut disk_write_ok = true;
             let active_name = if let Some(st) = target_item_id.and_then(|id| items.get_mut(&id)) {
-                st.out_file.write_all(payload).await?;
-                st.hasher.update(payload);
-                st.written += payload.len() as u64;
-                let _ = self.store.upsert_checkpoint(&ResumeCheckpoint {
-                    offer_id: offer.offer_id.clone(),
-                    item_id: st.meta.item_id,
-                    temp_path: st.temp_path.to_string_lossy().to_string(),
-                    received_bytes: st.written,
-                    updated_at_ms: now_millis(),
-                });
+                if st.out_file.write_all(payload).await.is_err() {
+                    disk_write_ok = false;
+                } else {
+                    st.hasher.update(payload);
+                    st.written += payload.len() as u64;
+                    let _ = self.store.upsert_checkpoint(&ResumeCheckpoint {
+                        offer_id: offer.offer_id.clone(),
+                        item_id: st.meta.item_id,
+                        temp_path: st.temp_path.to_string_lossy().to_string(),
+                        received_bytes: st.written,
+                        updated_at_ms: now_millis(),
+                    });
+                }
                 st.safe_name.clone()
             } else {
                 first_file.file_name.clone()
             };
+            if !disk_write_ok {
+                break;
+            }
 
             total_written += payload.len() as u64;
             session_written += payload.len() as u64;
@@ -1841,11 +1925,35 @@ impl WhooshCoreNode {
             );
         }
 
+        self.active_transfer.remove(&offer.offer_id);
+
         if !eof_received {
             for st in items.values_mut() {
                 let _ = st.out_file.flush().await;
             }
-            self.active_transfer.remove(&offer.offer_id);
+            let pct = if total_bytes > 0 {
+                ((total_written * 100) / total_bytes).min(99) as u8
+            } else {
+                0
+            };
+            let failed_rec = TransferRecord {
+                transfer_id: offer.offer_id.clone(),
+                peer_id: offer.sender_peer_id.clone(),
+                peer_name: offer.sender_name.clone(),
+                direction: "receive".into(),
+                file_name: files_summary.clone(),
+                file_size_bytes: total_bytes,
+                status: TransferStatus::Failed,
+                progress_pct: pct,
+                speed_mbps: 0.0,
+                speed_label: "传输已中断".into(),
+                saved_path: None,
+                blake3_hex: None,
+                created_at_ms: now_millis(),
+                received_bytes: total_written,
+            };
+            let _ = self.store.add_transfer(&failed_rec);
+            self.push_system_alert(format!("来自 {} 的文件接收已中断", offer.sender_name));
             return Ok(());
         }
 
@@ -1926,8 +2034,6 @@ impl WhooshCoreNode {
                 files_summary
             ));
         }
-
-        self.active_transfer.remove(&offer.offer_id);
 
         let complete = TransferCompletePacket {
             offer_id: offer.offer_id,
@@ -2145,6 +2251,42 @@ impl WhooshCoreNode {
         res
     }
 
+    async fn wait_for_transfer_decision(
+        &self,
+        offer_id: &str,
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> Result<TransferDecisionPacket, WhooshErrorCode> {
+        let mut dec_line = String::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(65));
+        tokio::pin!(deadline);
+        let read_fut = reader.read_line(&mut dec_line);
+        tokio::pin!(read_fut);
+        loop {
+            if self.aborted_transfers.remove(offer_id).is_some() {
+                self.active_transfer.remove(offer_id);
+                return Err(WhooshErrorCode::Dsk500IoFailure);
+            }
+            tokio::select! {
+                res = &mut read_fut => {
+                    if !matches!(res, Ok(n) if n > 0) {
+                        self.active_transfer.remove(offer_id);
+                        return Err(WhooshErrorCode::Trn408IceTimeout);
+                    }
+                    break;
+                }
+                _ = &mut deadline => {
+                    self.active_transfer.remove(offer_id);
+                    return Err(WhooshErrorCode::Trn408IceTimeout);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+        serde_json::from_str::<TransferDecisionPacket>(&dec_line).map_err(|_| {
+            self.active_transfer.remove(offer_id);
+            WhooshErrorCode::Trn408IceTimeout
+        })
+    }
+
     pub async fn send_file_paths_with_flags(
         &self,
         target_addr: SocketAddr,
@@ -2263,17 +2405,7 @@ impl WhooshCoreNode {
             return Err(WhooshErrorCode::Dsk500IoFailure);
         }
 
-        let mut dec_line = String::new();
-        let read_dec = tokio::time::timeout(Duration::from_secs(65), reader.read_line(&mut dec_line))
-            .await;
-        if !matches!(read_dec, Ok(Ok(n)) if n > 0) {
-            self.active_transfer.remove(&offer_id);
-            return Err(WhooshErrorCode::Trn408IceTimeout);
-        }
-        let Ok(decision) = serde_json::from_str::<TransferDecisionPacket>(&dec_line) else {
-            self.active_transfer.remove(&offer_id);
-            return Err(WhooshErrorCode::Trn408IceTimeout);
-        };
+        let decision = self.wait_for_transfer_decision(&offer_id, &mut reader).await?;
         if !decision.accepted {
             self.active_transfer.remove(&offer_id);
             if let Some(reason) = decision.reason.as_deref() {
@@ -2340,6 +2472,10 @@ impl WhooshCoreNode {
         let mut digests = Vec::with_capacity(entries.len());
         let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
         for ent in &entries {
+            if self.aborted_transfers.remove(&offer_id).is_some() {
+                self.active_transfer.remove(&offer_id);
+                return Err(WhooshErrorCode::Dsk500IoFailure);
+            }
             let mut file = match tokio::fs::File::open(&ent.path).await {
                 Ok(f) => f,
                 Err(_) => {
@@ -2361,6 +2497,10 @@ impl WhooshCoreNode {
             let mut offset = start_offset;
             let mut hasher = blake3::Hasher::new();
             loop {
+                if self.aborted_transfers.remove(&offer_id).is_some() {
+                    self.active_transfer.remove(&offer_id);
+                    return Err(WhooshErrorCode::Dsk500IoFailure);
+                }
                 let n = match file.read(&mut buf).await {
                     Ok(n) => n,
                     Err(_) => {
@@ -2388,9 +2528,12 @@ impl WhooshCoreNode {
                     hdr.encode_frame(chunk)
                 };
                 let len_prefix = (frame.len() as u32).to_be_bytes();
-                if write_half.write_all(&len_prefix).await.is_err()
-                    || write_half.write_all(&frame).await.is_err()
-                {
+                let write_res = tokio::time::timeout(Duration::from_secs(15), async {
+                    write_half.write_all(&len_prefix).await?;
+                    write_half.write_all(&frame).await
+                })
+                .await;
+                if !matches!(write_res, Ok(Ok(()))) {
                     self.active_transfer.remove(&offer_id);
                     return Err(WhooshErrorCode::Dsk500IoFailure);
                 }
@@ -2427,15 +2570,18 @@ impl WhooshCoreNode {
             digests.push(hasher.finalize().to_hex().to_string());
         }
 
-        if write_half.write_all(&0u32.to_be_bytes()).await.is_err()
-            || write_half.flush().await.is_err()
-        {
+        let eof_res = tokio::time::timeout(Duration::from_secs(15), async {
+            write_half.write_all(&0u32.to_be_bytes()).await?;
+            write_half.flush().await
+        })
+        .await;
+        if !matches!(eof_res, Ok(Ok(()))) {
             self.active_transfer.remove(&offer_id);
             return Err(WhooshErrorCode::Dsk500IoFailure);
         }
 
         let mut ack_line = String::new();
-        let _ = reader.read_line(&mut ack_line).await;
+        let _ = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut ack_line)).await;
         let complete = serde_json::from_str::<TransferCompletePacket>(&ack_line).ok();
         self.active_transfer.remove(&offer_id);
 
@@ -2550,25 +2696,48 @@ impl WhooshCoreNode {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        let mut offer_line = serde_json::to_vec(&offer).map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
-        offer_line.push(b'\n');
-        write_half
-            .write_all(&offer_line)
-            .await
-            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
-        write_half
-            .flush()
-            .await
-            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        let first_summary = if state_items.len() == 1 {
+            state_items[0].file_name.clone()
+        } else {
+            format!("{} 等 {} 项文件", state_items[0].file_name, state_items.len())
+        };
+        let started_at_ms = now_millis();
+        self.active_transfer.insert(
+            offer_id.clone(),
+            TransferRecord {
+                transfer_id: offer_id.clone(),
+                peer_id: peer.peer_id.clone(),
+                peer_name: peer.display_name.clone(),
+                direction: "send".into(),
+                file_name: first_summary.clone(),
+                file_size_bytes: total_bytes,
+                status: TransferStatus::Transferring,
+                progress_pct: 0,
+                speed_mbps: 0.0,
+                speed_label: "等待对方确认…".into(),
+                saved_path: None,
+                blake3_hex: None,
+                created_at_ms: started_at_ms,
+                received_bytes: 0,
+            },
+        );
 
-        let mut dec_line = String::new();
-        tokio::time::timeout(Duration::from_secs(65), reader.read_line(&mut dec_line))
-            .await
-            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?
-            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
-        let decision: TransferDecisionPacket =
-            serde_json::from_str(&dec_line).map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        let mut offer_line = match serde_json::to_vec(&offer) {
+            Ok(v) => v,
+            Err(_) => {
+                self.active_transfer.remove(&offer_id);
+                return Err(WhooshErrorCode::Dsk500IoFailure);
+            }
+        };
+        offer_line.push(b'\n');
+        if write_half.write_all(&offer_line).await.is_err() || write_half.flush().await.is_err() {
+            self.active_transfer.remove(&offer_id);
+            return Err(WhooshErrorCode::Dsk500IoFailure);
+        }
+
+        let decision = self.wait_for_transfer_decision(&offer_id, &mut reader).await?;
         if !decision.accepted {
+            self.active_transfer.remove(&offer_id);
             if let Some(reason) = decision.reason.as_deref() {
                 if reason.starts_with("encryption_mismatch") {
                     self.set_peer_error(&peer.peer_id, "加密设置不一致");
@@ -2633,12 +2802,6 @@ impl WhooshCoreNode {
                 initial_sent += it.offset;
             }
         }
-        let first_summary = if state_items.len() == 1 {
-            state_items[0].file_name.clone()
-        } else {
-            format!("{} 等 {} 项文件", state_items[0].file_name, state_items.len())
-        };
-        let started_at_ms = now_millis();
         let initial_pct = if total_bytes > 0 {
             ((initial_sent * 100) / total_bytes).min(100) as u8
         } else {
@@ -2691,6 +2854,11 @@ impl WhooshCoreNode {
         item_id: u32,
         chunk_bytes: &[u8],
     ) -> Result<u64, WhooshErrorCode> {
+        if self.aborted_transfers.remove(offer_id).is_some() {
+            self.active_send_streams.remove(offer_id);
+            self.active_transfer.remove(offer_id);
+            return Err(WhooshErrorCode::Dsk500IoFailure);
+        }
         let stream_arc = self
             .active_send_streams
             .get(offer_id)
@@ -2709,6 +2877,12 @@ impl WhooshCoreNode {
         let total_bytes = st.total_bytes;
 
         for sub in chunk_bytes.chunks(CHUNK_SIZE_BYTES) {
+            if self.aborted_transfers.remove(offer_id).is_some() {
+                drop(st);
+                self.active_send_streams.remove(offer_id);
+                self.active_transfer.remove(offer_id);
+                return Err(WhooshErrorCode::Dsk500IoFailure);
+            }
             let offset = st.files[idx].offset;
             st.files[idx].hasher.update(sub);
             let hdr = FileChunkHeader {
@@ -2717,21 +2891,28 @@ impl WhooshCoreNode {
                 offset,
             };
             let frame = if let Some(ref key) = aead_key {
-                let sealed = seal_chunk_payload(key, item_id, offset, sub)
-                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                let Ok(sealed) = seal_chunk_payload(key, item_id, offset, sub) else {
+                    drop(st);
+                    self.active_send_streams.remove(offer_id);
+                    self.active_transfer.remove(offer_id);
+                    return Err(WhooshErrorCode::Dsk500IoFailure);
+                };
                 hdr.encode_frame(&sealed)
             } else {
                 hdr.encode_frame(sub)
             };
             let len_prefix = (frame.len() as u32).to_be_bytes();
-            st.write_half
-                .write_all(&len_prefix)
-                .await
-                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
-            st.write_half
-                .write_all(&frame)
-                .await
-                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            let write_res = tokio::time::timeout(Duration::from_secs(15), async {
+                st.write_half.write_all(&len_prefix).await?;
+                st.write_half.write_all(&frame).await
+            })
+            .await;
+            if !matches!(write_res, Ok(Ok(()))) {
+                drop(st);
+                self.active_send_streams.remove(offer_id);
+                self.active_transfer.remove(offer_id);
+                return Err(WhooshErrorCode::Dsk500IoFailure);
+            }
             st.files[idx].offset += sub.len() as u64;
             st.total_sent += sub.len() as u64;
         }
@@ -2770,22 +2951,29 @@ impl WhooshCoreNode {
         &self,
         offer_id: &str,
     ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        if self.aborted_transfers.remove(offer_id).is_some() {
+            self.active_send_streams.remove(offer_id);
+            self.active_transfer.remove(offer_id);
+            return Err(WhooshErrorCode::Dsk500IoFailure);
+        }
         let (_, stream_arc) = self
             .active_send_streams
             .remove(offer_id)
             .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
         let mut st = stream_arc.lock().await;
-        st.write_half
-            .write_all(&0u32.to_be_bytes())
-            .await
-            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
-        st.write_half
-            .flush()
-            .await
-            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        let eof_res = tokio::time::timeout(Duration::from_secs(15), async {
+            st.write_half.write_all(&0u32.to_be_bytes()).await?;
+            st.write_half.flush().await
+        })
+        .await;
+        if !matches!(eof_res, Ok(Ok(()))) {
+            self.active_transfer.remove(offer_id);
+            return Err(WhooshErrorCode::Dsk500IoFailure);
+        }
 
         let mut ack_line = String::new();
-        let _ = st.reader.read_line(&mut ack_line).await;
+        let _ = tokio::time::timeout(Duration::from_secs(15), st.reader.read_line(&mut ack_line))
+            .await;
         let complete = serde_json::from_str::<TransferCompletePacket>(&ack_line).ok();
         self.active_transfer.remove(offer_id);
 
@@ -2832,8 +3020,33 @@ impl WhooshCoreNode {
     }
 
     pub fn abort_lan_stream_offer(&self, offer_id: &str) {
+        if offer_id.is_empty()
+            || offer_id == "*"
+            || offer_id.starts_with("tx_pending_")
+            || offer_id.starts_with("drop_tx_")
+        {
+            let active_ids: Vec<String> = self
+                .active_transfer
+                .iter()
+                .map(|e| e.key().clone())
+                .chain(self.active_send_streams.iter().map(|e| e.key().clone()))
+                .collect();
+            for id in active_ids {
+                self.aborted_transfers.insert(id.clone());
+                self.active_send_streams.remove(&id);
+                self.active_transfer.remove(&id);
+                if let Some((_, pending)) = self.pending_offers.remove(&id) {
+                    let _ = pending.responder.send((false, false));
+                }
+            }
+            return;
+        }
+        self.aborted_transfers.insert(offer_id.to_string());
         self.active_send_streams.remove(offer_id);
         self.active_transfer.remove(offer_id);
+        if let Some((_, pending)) = self.pending_offers.remove(offer_id) {
+            let _ = pending.responder.send((false, false));
+        }
     }
 
     pub async fn send_batch_bytes_with_offer_id_ext(

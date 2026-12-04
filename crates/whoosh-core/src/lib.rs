@@ -361,7 +361,10 @@ mod tests {
             .unwrap()
             .expect("resume checkpoint persisted");
         assert_eq!(cp.received_bytes, CHUNK_SIZE_BYTES as u64);
-        assert!(rx_store.list_transfers().unwrap().is_empty());
+        let phase1_hist = rx_store.list_transfers().unwrap();
+        assert_eq!(phase1_hist.len(), 1);
+        assert_eq!(phase1_hist[0].transfer_id, offer_id);
+        assert_eq!(phase1_hist[0].status, TransferStatus::Failed);
         assert!(!tmp_inbox.join("resume_big.bin").exists());
 
         // Phase 2: resume with the same offer_id and verify remaining chunks complete cleanly
@@ -1115,13 +1118,13 @@ mod tests {
         assert_eq!(ack["packet_kind"], "usb_hello_ack");
         assert_eq!(ack["qr_verified"], true);
 
-        // Node A must immediately show Node B as online & session-trusted!
+        // First-time QR connection must show Node B online as Unverified (requiring manual PIN confirmation)
         let peers_on_a = node_a.list_online_peers();
         let b_on_a = peers_on_a
             .iter()
             .find(|p| p.peer_id == id_b.peer_id)
             .expect("Node A must list QR-connected Node B as online");
-        assert_eq!(b_on_a.trust_level, TrustLevel::VerifiedSession);
+        assert_eq!(b_on_a.trust_level, TrustLevel::Unverified);
         assert_eq!(b_on_a.tcp_port, node_b.tcp_port);
 
         // Even if live_peers is cleared while trusted in DB, incoming transfer re-registers B as online on A
@@ -1152,6 +1155,11 @@ mod tests {
             node_a.list_online_peers().iter().any(|p| p.peer_id == id_b.peer_id),
             "incoming transfer must re-register/keep sender online"
         );
+
+        // Deleting peer removes it from both trusted_peers DB and live_peers
+        assert!(node_a.delete_peer_record(&id_b.peer_id).unwrap());
+        assert!(s_a.list_trusted_peers().unwrap().is_empty());
+        assert!(!node_a.list_online_peers().iter().any(|p| p.peer_id == id_b.peer_id));
 
         let _ = std::fs::remove_dir_all(&tmp_rx);
     }
@@ -1239,6 +1247,208 @@ mod tests {
         let done = node_a.finish_lan_stream_offer(&offer_id).await.unwrap();
         assert_eq!(done.len(), 1);
         assert!(node_a.active_transfer.get(&offer_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
+
+    #[tokio::test]
+    async fn aborted_sender_stream_marks_receiver_failed_and_clears_active_transfer() {
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_abort_rx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let mut prefs_b = s_b.get_prefs().unwrap();
+        prefs_b.save_dir = tmp_rx.to_string_lossy().to_string();
+        s_b.save_prefs(&prefs_b).unwrap();
+
+        let id_a = s_a.get_identity().unwrap();
+        s_b.upsert_trusted_peer(&PeerDevice {
+            peer_id: id_a.peer_id.clone(),
+            display_name: "Sender A".into(),
+            device_type: "desktop".into(),
+            fingerprint: id_a.fingerprint.clone(),
+            transport: TransportKind::LanQuic,
+            trust_level: TrustLevel::TrustedPermanent,
+            network_hint: String::new(),
+            online: true,
+            ip_addr: "127.0.0.1".into(),
+            tcp_port: 0,
+            http_port: 0,
+            accent_hex: "#D0F0DC".into(),
+            badge_hex: "#10B981".into(),
+            remark: String::new(),
+            error_message: String::new(),
+        })
+        .unwrap();
+
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        let id_b = s_b.get_identity().unwrap();
+        node_a.record_direct_peer(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Rx B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        let outcome = node_a
+            .start_lan_stream_offer(&id_b.peer_id, vec![("aborted.bin".into(), 8192)], false)
+            .await
+            .unwrap();
+        let offer_id = match outcome {
+            LanStreamStartOutcome::Accepted { offer_id, .. } => offer_id,
+            LanStreamStartOutcome::Rejected(_) => panic!("expected accept"),
+        };
+
+        node_a
+            .write_lan_stream_chunk(&offer_id, 1, &vec![7u8; 1024])
+            .await
+            .unwrap();
+
+        // Wait briefly until receiver has actually processed the 1024-byte chunk
+        let mut saw_rx_active = false;
+        for _ in 0..60 {
+            if node_b
+                .active_transfer
+                .get(&offer_id)
+                .map(|e| e.received_bytes >= 1024)
+                .unwrap_or(false)
+            {
+                saw_rx_active = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(saw_rx_active, "receiver should track incoming active transfer bytes");
+
+        // Abort on sender side (closes TCP write_half without EOF sentinel)
+        node_a.abort_lan_stream_offer(&offer_id);
+        assert!(node_a.active_transfer.get(&offer_id).is_none());
+
+        // Receiver must exit active_transfer and record a Failed transfer in store
+        let mut recorded_failed = false;
+        for _ in 0..60 {
+            let still_active = node_b.active_transfer.get(&offer_id).is_some();
+            let list = s_b.list_transfers().unwrap();
+            if !still_active
+                && list
+                    .iter()
+                    .any(|t| t.transfer_id == offer_id && t.status == TransferStatus::Failed)
+            {
+                recorded_failed = true;
+                let failed = list.iter().find(|t| t.transfer_id == offer_id).unwrap();
+                assert_eq!(failed.progress_pct, 12);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            recorded_failed,
+            "receiver must remove active_transfer and persist Failed record when sender aborts"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
+
+    #[tokio::test]
+    async fn corrupt_chunk_frame_clears_receiver_active_transfer_and_records_failed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_corrupt_rx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let mut prefs_b = s_b.get_prefs().unwrap();
+        prefs_b.save_dir = tmp_rx.to_string_lossy().to_string();
+        s_b.save_prefs(&prefs_b).unwrap();
+
+        let id_a = s_a.get_identity().unwrap();
+        s_b.upsert_trusted_peer(&PeerDevice {
+            peer_id: id_a.peer_id.clone(),
+            display_name: "Trusted Sender".into(),
+            device_type: "desktop".into(),
+            fingerprint: id_a.fingerprint.clone(),
+            transport: TransportKind::LanQuic,
+            trust_level: TrustLevel::TrustedPermanent,
+            network_hint: String::new(),
+            online: true,
+            ip_addr: "127.0.0.1".into(),
+            tcp_port: 0,
+            http_port: 0,
+            accent_hex: "#D0F0DC".into(),
+            badge_hex: "#10B981".into(),
+            remark: String::new(),
+            error_message: String::new(),
+        })
+        .unwrap();
+
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", node_b.tcp_port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+
+        let offer_id = format!("tx_corrupt_{}", Uuid::new_v4().simple());
+        let offer = whoosh_protocol::TransferOfferHeader {
+            offer_id: offer_id.clone(),
+            sender_peer_id: id_a.peer_id.clone(),
+            sender_name: "Trusted Sender".into(),
+            sender_fingerprint: id_a.fingerprint.clone(),
+            session_nonce: "nonce_corrupt".into(),
+            files: vec![whoosh_protocol::TransferOfferFileItem {
+                item_id: 1,
+                file_name: "corrupt.bin".into(),
+                size_bytes: 4096,
+                blake3_hex: None,
+            }],
+            cipher_suite: None,
+            sender_tcp_port: 0,
+            sender_device_type: Some("desktop".into()),
+            chat_attachment: false,
+            kvm_drag_drop: false,
+        };
+        let mut line = serde_json::to_vec(&offer).unwrap();
+        line.push(b'\n');
+        w.write_all(&line).await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut dec_line = String::new();
+        reader.read_line(&mut dec_line).await.unwrap();
+
+        // Send invalid chunk length prefix (0xFFFFFFFF) then close
+        w.write_all(&0xFFFFFFFFu32.to_be_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        drop(w);
+
+        let mut cleared_and_failed = false;
+        for _ in 0..60 {
+            let active = node_b.active_transfer.get(&offer_id).is_some();
+            let list = s_b.list_transfers().unwrap();
+            if !active
+                && list
+                    .iter()
+                    .any(|t| t.transfer_id == offer_id && t.status == TransferStatus::Failed)
+            {
+                cleared_and_failed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            cleared_and_failed,
+            "corrupt chunk frame must still clear active_transfer and persist Failed status"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_rx);
     }

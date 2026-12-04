@@ -512,6 +512,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/ipc/cmd_scan_or_join_room", post(scan_or_join_handler))
         .route("/ipc/cmd_update_desktop_prefs", post(update_prefs_handler))
         .route("/ipc/trust.revoke_peer", post(revoke_peer_handler))
+        .route("/ipc/trust.delete_peer", post(delete_peer_handler))
+        .route("/ipc/trust.save_trusted_peer", post(save_trusted_peer_handler))
         .route("/ipc/trust.set_remark", post(set_remark_handler))
         .route("/ipc/trust.request_pair", post(request_pair_handler))
         .route("/ipc/trust.confirm_local_pair", post(confirm_local_pair_handler))
@@ -819,9 +821,6 @@ async fn announce_peer_handler(
     };
     if qr_verified {
         state.core.record_direct_peer(pkt, ip);
-        state
-            .core
-            .set_peer_session_trusted(peer_id, display_name, &fingerprint);
     } else {
         state.core.record_beacon(pkt, ip);
     }
@@ -2301,9 +2300,10 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                             },
                             ip.clone(),
                         );
-                        state
-                            .core
-                            .set_peer_session_trusted(&peer_id, &display_name, &fingerprint);
+                        let already_trusted = matches!(
+                            state.core.store.get_peer_trust(&peer_id).ok().flatten(),
+                            Some(TrustLevel::TrustedPermanent)
+                        );
 
                         return Json(ApiResponse::ok(json!({
                             "room_id": room_id,
@@ -2316,6 +2316,7 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                                 "display_name": display_name,
                                 "ip_addr": ip,
                                 "tcp_port": bundle.t,
+                                "already_trusted": already_trusted,
                             }
                         })))
                         .into_response();
@@ -2337,9 +2338,10 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                             },
                             ip.clone(),
                         );
-                        state
-                            .core
-                            .set_peer_session_trusted(&peer_id, &display_name, &fingerprint);
+                        let already_trusted = matches!(
+                            state.core.store.get_peer_trust(&peer_id).ok().flatten(),
+                            Some(TrustLevel::TrustedPermanent)
+                        );
                         return Json(ApiResponse::ok(json!({
                             "room_id": room_id,
                             "connected": true,
@@ -2351,6 +2353,7 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                                 "display_name": display_name,
                                 "ip_addr": ip,
                                 "tcp_port": bundle.t,
+                                "already_trusted": already_trusted,
                             }
                         })))
                         .into_response();
@@ -2404,11 +2407,16 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                 },
                 host.clone(),
             );
+            let already_trusted = matches!(
+                state.core.store.get_peer_trust(&peer_id).ok().flatten(),
+                Some(TrustLevel::TrustedPermanent)
+            );
             direct_peer_json = json!({
                 "peer_id": peer_id,
                 "display_name": display_name,
                 "ip_addr": host,
                 "tcp_port": tcp_port,
+                "already_trusted": already_trusted,
             });
         }
         if !host.is_empty() && tcp_port > 0 {
@@ -2528,6 +2536,102 @@ async fn revoke_peer_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -
         "revoked_peer": peer_id,
         "trusted_peer_count": format!("已信任设备 · {trusted_cnt} 台"),
         "peers": peers
+    })))
+    .into_response()
+}
+
+async fn delete_peer_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let peer_id = body
+        .get("peer_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if peer_id.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少设备 ID");
+    }
+    match state.core.delete_peer_record(peer_id) {
+        Ok(deleted) => Json(ApiResponse::ok(json!({
+            "deleted": deleted,
+            "peer_id": peer_id,
+            "peers": state.core.list_online_peers(),
+            "trusted_peers": state.core.store.list_trusted_peers().unwrap_or_default(),
+        })))
+        .into_response(),
+        Err(e) => api_error(e, "删除设备记录失败"),
+    }
+}
+
+async fn save_trusted_peer_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let peer_id = body
+        .get("peer_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if peer_id.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少设备 ID");
+    }
+    let display_name = body
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("WebRTC 已连接设备")
+        .trim()
+        .to_string();
+    let device_type = body
+        .get("device_type")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("desktop")
+        .trim()
+        .to_string();
+    let fingerprint = body
+        .get("fingerprint")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("sha256:webrtc")
+        .trim()
+        .to_string();
+    let transport = match body
+        .get("transport")
+        .and_then(|v| v.as_str())
+        .unwrap_or("webrtc")
+    {
+        "usb_direct" => whoosh_protocol::TransportKind::UsbDirect,
+        "lan_quic" => whoosh_protocol::TransportKind::LanQuic,
+        _ => whoosh_protocol::TransportKind::WebRtcP2p,
+    };
+    let peer = whoosh_core::PeerDevice {
+        peer_id: peer_id.to_string(),
+        display_name,
+        device_type,
+        fingerprint,
+        transport,
+        trust_level: TrustLevel::TrustedPermanent,
+        network_hint: "已信任 · 跨网直连".to_string(),
+        online: true,
+        ip_addr: String::new(),
+        tcp_port: 0,
+        http_port: 0,
+        accent_hex: "#D0F0DC".to_string(),
+        badge_hex: "#10B981".to_string(),
+        remark: state
+            .core
+            .store
+            .get_peer_remarks()
+            .get(peer_id)
+            .cloned()
+            .unwrap_or_default(),
+        error_message: String::new(),
+    };
+    if let Err(e) = state.core.store.upsert_trusted_peer(&peer) {
+        return api_error(e, "保存信任设备失败");
+    }
+    Json(ApiResponse::ok(json!({
+        "saved": true,
+        "peer": peer,
+        "trusted_peers": state.core.store.list_trusted_peers().unwrap_or_default(),
     })))
     .into_response()
 }
@@ -3016,9 +3120,9 @@ async fn transfer_stream_abort_handler(
 ) -> Response {
     let body = parse_optional_json(&bytes);
     let offer_id = body.get("offer_id").and_then(|v| v.as_str()).unwrap_or("");
-    if !offer_id.is_empty() {
-        state.core.abort_lan_stream_offer(offer_id);
-    }
+    state
+        .core
+        .abort_lan_stream_offer(if offer_id.is_empty() { "*" } else { offer_id });
     Json(ApiResponse::ok(json!({ "aborted": true }))).into_response()
 }
 
@@ -5054,6 +5158,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(join_res.status(), StatusCode::OK);
+        let j_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(join_res.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j_json["data"]["direct_peer"]["already_trusted"], false);
 
         let list_a = app_a
             .clone()
@@ -5065,9 +5174,47 @@ mod tests {
         )
         .unwrap();
         let peers_on_a = list_a_json["data"]["peers"].as_array().unwrap();
-        assert!(
-            peers_on_a.iter().any(|p| p["peer_id"] == id_b.peer_id),
-            "Device A must show Device B online right after B joins A's QR link"
-        );
+        let b_entry = peers_on_a
+            .iter()
+            .find(|p| p["peer_id"] == id_b.peer_id)
+            .expect("Device A must show Device B online right after B joins A's QR link");
+        assert_eq!(b_entry["trust_level"], "unverified");
+
+        // 4. Save permanent trust & delete peer endpoint clears trusted_peers and live_peers
+        let save_res = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/trust.save_trusted_peer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "peer_id": id_b.peer_id,
+                            "display_name": "Peer B",
+                            "device_type": "desktop",
+                            "fingerprint": id_b.fingerprint,
+                            "transport": "webrtc"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_res.status(), StatusCode::OK);
+        assert_eq!(store_a.list_trusted_peers().unwrap().len(), 1);
+
+        let del_res = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/trust.delete_peer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "peer_id": id_b.peer_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+        assert!(store_a.list_trusted_peers().unwrap().is_empty());
+        assert!(!node_a.list_online_peers().iter().any(|p| p.peer_id == id_b.peer_id));
     }
 }

@@ -430,6 +430,17 @@ function stripIpBrackets(raw: string): string {
   return trimmed;
 }
 
+function deriveClientTofuPin(nonce: string, fpA: string, fpB: string): string[] {
+  const [minFp, maxFp] = fpA <= fpB ? [fpA, fpB] : [fpB, fpA];
+  const combined = `${nonce}|${minFp}|${maxFp}`;
+  const bytes = new TextEncoder().encode(combined);
+  let acc = 0;
+  for (const b of bytes) {
+    acc = (acc * 131 + b) % 10000;
+  }
+  return String(acc).padStart(4, '0').split('');
+}
+
 function isValidIpv4(ip: string): boolean {
   const parts = ip.split('.');
   if (parts.length !== 4) return false;
@@ -573,6 +584,7 @@ export default function App() {
   const [manualPublicIpInput, setManualPublicIpInput] = useState('');
   const [savingManualPublicIp, setSavingManualPublicIp] = useState(false);
   const [externalUrl, setExternalUrl] = useState('');
+  const [joiningExternal, setJoiningExternal] = useState(false);
   const [rtcState, setRtcState] = useState<'idle' | 'connecting' | 'connected'>('idle');
   const [rtcStatusLabel, setRtcStatusLabel] = useState('未连接 WebRTC');
   const [rtcPeer, setRtcPeer] = useState<{
@@ -580,6 +592,28 @@ export default function App() {
     display_name: string;
     device_type: string;
     fingerprint?: string;
+  } | null>(null);
+  const [rtcPeerVerified, setRtcPeerVerified] = useState(false);
+  const [rtcPinModal, setRtcPinModal] = useState<{
+    peerId: string;
+    peerName: string;
+    deviceType: string;
+    fingerprint: string;
+    pinDigits: string[];
+    localConfirmed: boolean;
+    remoteConfirmed: boolean;
+  } | null>(null);
+  const rtcPinModalRef = useRef(rtcPinModal);
+  rtcPinModalRef.current = rtcPinModal;
+  const trustedPeersRef = useRef<Peer[]>([]);
+  trustedPeersRef.current = trustedPeers;
+  const activeRoomIdRef = useRef('');
+  activeRoomIdRef.current = activeRoomId;
+  const [peerContextMenu, setPeerContextMenu] = useState<{
+    peer: Peer;
+    isOnline: boolean;
+    x: number;
+    y: number;
   } | null>(null);
   const [selfIdentity, setSelfIdentity] = useState<{ peer_id: string; fingerprint: string } | null>(null);
   const selfIdentityRef = useRef<{ peer_id: string; fingerprint: string } | null>(null);
@@ -621,9 +655,15 @@ export default function App() {
   const [stagedFiles, setStagedFiles] = useState<StagedFile[]>([]);
   const [sendMode, setSendMode] = useState<'lan' | 'webrtc'>('lan');
   const [sendingBusy, setSendingBusy] = useState(false);
+  const sendingBusyRef = useRef<boolean>(false);
+  sendingBusyRef.current = sendingBusy;
+  const abortTxRef = useRef<boolean>(false);
   const [sendProgressText, setSendProgressText] = useState('');
   const [pendingRtcOffer, setPendingRtcOffer] = useState<PendingRtcOffer | null>(null);
   const [activeReceive, setActiveReceive] = useState<ActiveReceiveState | null>(null);
+  const activeReceiveRef = useRef<ActiveReceiveState | null>(null);
+  activeReceiveRef.current = activeReceive;
+  const lastRtcRxAtRef = useRef<number>(0);
 
   // Action bubble (+ FAB & trusted peer click)
   const [actionBubble, setActionBubble] = useState<{
@@ -787,19 +827,39 @@ export default function App() {
             };
           }
           if (prev && prev.source === 'lan' && (prev.status === 'receiving' || prev.status === 'sending')) {
-            const doneRec =
-              list.find((t) => t.transfer_id === prev.id || t.transfer_id.startsWith(`${prev.id}_`)) ||
-              (list[0]?.direction === prev.direction ? list[0] : undefined);
+            const doneRec = list.find(
+              (t) => t.transfer_id === prev.id || t.transfer_id.startsWith(`${prev.id}_`),
+            );
             if (doneRec) {
+              const failed = doneRec.status === 'failed' || doneRec.status === 'rejected';
               return {
                 ...prev,
-                progressPct: 100,
-                receivedBytes: prev.totalBytes || doneRec.file_size_bytes || prev.receivedBytes,
-                speedMbps: doneRec.speed_mbps ?? prev.speedMbps,
-                speedLabel: doneRec.speed_label,
+                progressPct: failed
+                  ? typeof doneRec.progress_pct === 'number'
+                    ? doneRec.progress_pct
+                    : prev.progressPct
+                  : 100,
+                receivedBytes: failed
+                  ? doneRec.received_bytes ?? prev.receivedBytes
+                  : prev.totalBytes || doneRec.file_size_bytes || prev.receivedBytes,
+                speedMbps: failed ? 0 : doneRec.speed_mbps ?? prev.speedMbps,
+                speedLabel: doneRec.speed_label || (failed ? '传输已中断' : prev.speedLabel),
+                completedAtMs: prev.completedAtMs || Date.now(),
+                status: failed ? 'failed' : 'completed',
+                savedPath: failed ? prev.savedPath : doneRec.saved_path,
+              };
+            }
+            const ageMs = Date.now() - (prev.startedAtMs || Date.now());
+            if (
+              (prev.status === 'receiving' && ageMs > 2500) ||
+              (prev.status === 'sending' && !sendingBusyRef.current && ageMs > 1500)
+            ) {
+              return {
+                ...prev,
+                speedMbps: 0,
+                speedLabel: prev.direction === 'send' ? '发送已中断' : '连接已中断',
                 completedAtMs: Date.now(),
-                status: doneRec.status === 'failed' ? 'failed' : 'completed',
-                savedPath: doneRec.saved_path,
+                status: 'failed',
               };
             }
           }
@@ -848,14 +908,36 @@ export default function App() {
     }
   };
 
+  const failWebRtcTransfer = (reason: string) => {
+    rxFileRef.current = null;
+    rxBatchRef.current = null;
+    lastRtcRxAtRef.current = 0;
+    setPendingRtcOffer(null);
+    setActiveReceive((prev) =>
+      prev &&
+      prev.source === 'webrtc' &&
+      (prev.status === 'receiving' || prev.status === 'sending' || prev.status === 'waiting_accept')
+        ? {
+            ...prev,
+            status: 'failed',
+            speedMbps: 0,
+            speedLabel: reason,
+            completedAtMs: Date.now(),
+          }
+        : prev,
+    );
+  };
+
   const cleanupWebRtc = () => {
     dcRef.current?.close();
     dcRef.current = null;
     pcRef.current?.close();
     pcRef.current = null;
     pendingCandidatesRef.current = [];
-    rxFileRef.current = null;
+    failWebRtcTransfer('WebRTC 连接已断开');
     setRtcPeer(null);
+    setRtcPeerVerified(false);
+    setRtcPinModal(null);
     setRtcState('idle');
     setRtcStatusLabel('未连接 WebRTC');
   };
@@ -887,7 +969,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowTickMs(Date.now()), 1000);
+    const id = window.setInterval(() => {
+      setNowTickMs(Date.now());
+      const cur = activeReceiveRef.current;
+      if (cur && cur.source === 'webrtc' && cur.status === 'receiving') {
+        const dcOpen = dcRef.current?.readyState === 'open';
+        const staleMs = lastRtcRxAtRef.current > 0 ? performance.now() - lastRtcRxAtRef.current : 0;
+        if (!dcOpen || staleMs > 12000) {
+          failWebRtcTransfer(dcOpen ? '接收超时或网络已中断' : 'WebRTC 连接已断开');
+          showToast('文件接收已中断', 'error');
+        }
+      }
+    }, 1000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -1057,6 +1150,10 @@ export default function App() {
           setPendingRtcOffer(null);
           return;
         }
+        if (peerContextMenu) {
+          setPeerContextMenu(null);
+          return;
+        }
         if (fileDragOverlay.active) {
           setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
           return;
@@ -1108,7 +1205,7 @@ export default function App() {
       window.removeEventListener('whoosh-shortcut', onNativeShortcut);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [tab, rtcState, pairingUrl, incomingPinModal, outgoingPairModal, pendingTofu, pendingRtcOffer, fileDragOverlay.active, showManualPublicIpModal]);
+  }, [tab, rtcState, pairingUrl, incomingPinModal, outgoingPairModal, pendingTofu, pendingRtcOffer, peerContextMenu, fileDragOverlay.active, showManualPublicIpModal]);
 
   const placementTextMap: Record<KvmPlacement, string> = {
     left: '左侧',
@@ -1457,9 +1554,15 @@ export default function App() {
       }
     };
     dc.onclose = () => {
+      failWebRtcTransfer('WebRTC 连接已断开');
       setRtcPeer(null);
+      setRtcPeerVerified(false);
+      setRtcPinModal(null);
       setRtcState('idle');
       setRtcStatusLabel('WebRTC 连接已断开');
+    };
+    dc.onerror = () => {
+      failWebRtcTransfer('WebRTC 连接异常中断');
     };
     dc.onmessage = async (evt) => {
       if (typeof evt.data === 'string') {
@@ -1481,12 +1584,68 @@ export default function App() {
         };
         if (msg.type === 'peer_hello') {
           const pid = msg.peerId?.trim() || 'webrtc_peer';
+          const pname = msg.displayName?.trim() || 'WebRTC 已连接设备';
+          const dtype = msg.deviceType || 'desktop';
+          const fp = msg.fingerprint?.trim() || '';
           setRtcPeer({
             peer_id: pid,
-            display_name: msg.displayName?.trim() || 'WebRTC 已连接设备',
-            device_type: msg.deviceType || 'desktop',
-            fingerprint: msg.fingerprint,
+            display_name: pname,
+            device_type: dtype,
+            fingerprint: fp,
           });
+          const alreadyTrusted = trustedPeersRef.current.some(
+            (tp) => tp.peer_id === pid && tp.trust_level === 'trusted_permanent',
+          );
+          if (alreadyTrusted) {
+            setRtcPeerVerified(true);
+            setRtcPinModal(null);
+          } else {
+            setRtcPeerVerified(false);
+            const pinDigits = deriveClientTofuPin(
+              activeRoomIdRef.current || 'webrtc',
+              selfIdentityRef.current?.fingerprint || '',
+              fp,
+            );
+            setRtcPinModal({
+              peerId: pid,
+              peerName: pname,
+              deviceType: dtype,
+              fingerprint: fp || 'sha256:webrtc',
+              pinDigits,
+              localConfirmed: false,
+              remoteConfirmed: false,
+            });
+          }
+        } else if (msg.type === 'rtc_pair_decision') {
+          if (!msg.accepted) {
+            setRtcPinModal(null);
+            setRtcPeerVerified(false);
+            showToast('对方拒绝了首次连接验证码核对，已断开连接', 'error');
+            cleanupWebRtc();
+            return;
+          }
+          const cur = rtcPinModalRef.current;
+          if (cur) {
+            if (cur.localConfirmed) {
+              setRtcPeerVerified(true);
+              setRtcPinModal(null);
+              await fetch(`${API_BASE}/ipc/trust.save_trusted_peer`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  peer_id: cur.peerId,
+                  display_name: cur.peerName,
+                  device_type: cur.deviceType,
+                  fingerprint: cur.fingerprint,
+                  transport: 'webrtc',
+                }),
+              }).catch(() => {});
+              showToast(`已完成与 ${cur.peerName} 的首次验证码确认并永久信任`, 'success');
+              await loadAll();
+            } else {
+              setRtcPinModal((prev) => (prev ? { ...prev, remoteConfirmed: true } : null));
+            }
+          }
         } else if (msg.type === 'text' && msg.text) {
           setToast(`收到对端 WebRTC 文本：${msg.text}`);
         } else if (msg.type === 'file_offer' && msg.offerId && msg.files) {
@@ -1523,7 +1682,11 @@ export default function App() {
             rtcAcceptWaitersRef.current.delete(msg.offerId);
             resolver(Boolean(msg.accepted));
           }
+        } else if (msg.type === 'file_cancel') {
+          failWebRtcTransfer('发送端已取消传输');
+          showToast('发送端已取消文件传输', 'error');
         } else if (msg.type === 'file_meta' && msg.name) {
+          lastRtcRxAtRef.current = performance.now();
           rxFileRef.current = {
             name: msg.name,
             size: msg.size ?? 0,
@@ -1608,6 +1771,7 @@ export default function App() {
           }
         }
       } else if (evt.data instanceof ArrayBuffer && rxFileRef.current) {
+        lastRtcRxAtRef.current = performance.now();
         const chunk = new Uint8Array(evt.data);
         rxFileRef.current.received += chunk.byteLength;
         rxFileRef.current.chunks.push(chunk);
@@ -1645,6 +1809,16 @@ export default function App() {
       iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
     });
     pcRef.current = pc;
+
+    pc.onconnectionstatechange = () => {
+      if (
+        pc.connectionState === 'disconnected' ||
+        pc.connectionState === 'failed' ||
+        pc.connectionState === 'closed'
+      ) {
+        failWebRtcTransfer('WebRTC 连接已中断');
+      }
+    };
 
     pc.onicecandidate = async (ev) => {
       if (!ev.candidate || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
@@ -1856,51 +2030,143 @@ export default function App() {
   };
 
   const joinExternalUrl = async () => {
+    if (joiningExternal) return;
     const trimmed = externalUrl.trim();
     if (!trimmed) {
       setToast('请先粘贴配对链接');
       return;
     }
+    setJoiningExternal(true);
     try {
-      const res = await fetch(`${API_BASE}/ipc/cmd_scan_or_join_room`, {
+      let joinedDirect = false;
+      try {
+        const res = await fetch(`${API_BASE}/ipc/cmd_scan_or_join_room`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: trimmed }),
+        }).then((r) => r.json());
+        if (res?.success && res.data?.direct_peer) {
+          const dp = res.data.direct_peer as {
+            peer_id: string;
+            display_name: string;
+            ip_addr: string;
+            tcp_port: number;
+            already_trusted?: boolean;
+          };
+          setTargetPeer(dp.peer_id);
+          setSendMode('lan');
+          setTab('home');
+          await loadAll();
+          if (dp.already_trusted) {
+            setToast(`已通过加密通道连接已信任设备 ${dp.display_name}`);
+          } else {
+            try {
+              const pairRes = await fetch(`${API_BASE}/ipc/trust.request_pair`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ peer_id: dp.peer_id }),
+              }).then((r) => r.json());
+              if (pairRes?.success && pairRes.data?.pair) {
+                setOutgoingPairModal(pairRes.data.pair as OutgoingPair);
+              }
+            } catch {
+              // fallback toast below
+            }
+            setToast(`首次连接 ${dp.display_name}，请双方核对 4 位安全验证码并确认`);
+          }
+          joinedDirect = true;
+          return;
+        }
+        if (!res?.success && trimmed.includes('ep=')) {
+          setToast(res?.message || '解密或测试候选地址失败，请确认双方在同一网络或公网可达');
+          return;
+        }
+      } catch {
+        if (trimmed.includes('ep=')) {
+          setToast('接入加密配对链接失败，请确认本地服务正常运行');
+          return;
+        }
+        // fall through to WebRTC room join
+      }
+
+      if (!joinedDirect) {
+        const parsed = parsePairingLink(trimmed);
+        if (!parsed) {
+          setToast('链接格式无效：需要包含 ?r=房间号 和 #key=密钥');
+          return;
+        }
+        connectWebRtcRoom(parsed.roomId, parsed.secretKey);
+      }
+    } finally {
+      setJoiningExternal(false);
+    }
+  };
+
+  const deletePeerById = async (peer: Peer) => {
+    setPeerContextMenu(null);
+    try {
+      const res = await fetch(`${API_BASE}/ipc/trust.delete_peer`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: trimmed }),
+        body: JSON.stringify({ peer_id: peer.peer_id }),
       }).then((r) => r.json());
-      if (res?.success && res.data?.direct_peer) {
-        const dp = res.data.direct_peer as {
-          peer_id: string;
-          display_name: string;
-          ip_addr: string;
-          tcp_port: number;
-        };
-        setTargetPeer(dp.peer_id);
-        setSendMode('lan');
-        setTab('home');
+      if (res?.success) {
+        if (targetPeer === peer.peer_id) {
+          setTargetPeer('');
+        }
         await loadAll();
-        setToast(
-          `已通过加密通道优选连接 ${dp.display_name}，点击设备即可核对并发送文件`,
-        );
-        return;
-      }
-      if (!res?.success && trimmed.includes('ep=')) {
-        setToast(res?.message || '解密或测试候选地址失败，请确认双方在同一网络或公网可达');
-        return;
+        showToast(`已删除设备 ${getPeerDisplayTitle(peer)}`, 'success');
+      } else {
+        showToast(res?.message || '删除设备失败', 'error');
       }
     } catch {
-      if (trimmed.includes('ep=')) {
-        setToast('接入加密配对链接失败，请确认本地服务正常运行');
-        return;
-      }
-      // fall through to WebRTC room join
+      showToast('删除设备失败，请检查本地服务', 'error');
     }
+  };
 
-    const parsed = parsePairingLink(trimmed);
-    if (!parsed) {
-      setToast('链接格式无效：需要包含 ?r=房间号 和 #key=密钥');
+  const respondRtcPinConfirm = async (accepted: boolean) => {
+    const cur = rtcPinModal;
+    if (!cur) return;
+    if (!accepted) {
+      try {
+        if (dcRef.current?.readyState === 'open') {
+          dcRef.current.send(JSON.stringify({ type: 'rtc_pair_decision', accepted: false }));
+        }
+      } catch {
+        // ignore
+      }
+      setRtcPinModal(null);
+      setRtcPeerVerified(false);
+      showToast('已拒绝并断开此次首次连接', 'info');
+      cleanupWebRtc();
       return;
     }
-    connectWebRtcRoom(parsed.roomId, parsed.secretKey);
+    try {
+      if (dcRef.current?.readyState === 'open') {
+        dcRef.current.send(JSON.stringify({ type: 'rtc_pair_decision', accepted: true }));
+      }
+    } catch {
+      // ignore
+    }
+    if (cur.remoteConfirmed) {
+      setRtcPeerVerified(true);
+      setRtcPinModal(null);
+      await fetch(`${API_BASE}/ipc/trust.save_trusted_peer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          peer_id: cur.peerId,
+          display_name: cur.peerName,
+          device_type: cur.deviceType,
+          fingerprint: cur.fingerprint,
+          transport: 'webrtc',
+        }),
+      }).catch(() => {});
+      showToast(`已完成与 ${cur.peerName} 的首次验证码确认并永久信任`, 'success');
+      await loadAll();
+    } else {
+      setRtcPinModal((prev) => (prev ? { ...prev, localConfirmed: true } : null));
+    }
   };
 
   const openDirectChatForPeer = async (peerId?: string) => {
@@ -2047,9 +2313,9 @@ export default function App() {
             kind: 'webrtc' as const,
             peerId: rtcPeer?.peer_id || 'webrtc_active',
             displayName: rtcPeer?.display_name || 'WebRTC 已连接设备',
-            subtitle: 'WebRTC · 在线直连',
+            subtitle: rtcPeerVerified ? 'WebRTC · 在线直连' : 'WebRTC · 待核对验证码',
             deviceType: rtcPeer?.device_type || 'desktop',
-            trusted: true,
+            trusted: rtcPeerVerified,
           },
         ]
       : []),
@@ -2061,6 +2327,7 @@ export default function App() {
     files: File[],
     chatAttachment: boolean,
   ): Promise<{ accepted: boolean; transfers: { status?: string }[]; rejectedReason?: string }> => {
+    abortTxRef.current = false;
     const totalAllBytes = files.reduce((sum, f) => sum + f.size, 0);
     const fileSummary =
       files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 项文件`;
@@ -2119,6 +2386,14 @@ export default function App() {
     }
 
     const offerId = String(startRes.data.offer_id || '');
+    if (abortTxRef.current) {
+      await fetch(`${API_BASE}/ipc/transfer.stream.abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offer_id: offerId }),
+      }).catch(() => {});
+      throw new Error('已取消发送');
+    }
     const resumeMap = new Map<number, number>();
     if (Array.isArray(startRes.data?.resume_offsets)) {
       for (const pair of startRes.data.resume_offsets as [number, number][]) {
@@ -2170,6 +2445,9 @@ export default function App() {
         }
 
         while (offset < file.size) {
+          if (abortTxRef.current) {
+            throw new Error('已取消发送');
+          }
           const end = Math.min(offset + SLICE_SIZE, file.size);
           const ab = await file.slice(offset, end).arrayBuffer();
           const chunkRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
@@ -2254,6 +2532,7 @@ export default function App() {
   };
 
   const sendFilesViaWebRtc = async (files: File[], targetDisplayName?: string): Promise<boolean> => {
+    abortTxRef.current = false;
     const dc = dcRef.current;
     if (!dc || dc.readyState !== 'open') {
       setToast('WebRTC 尚未连接，请先在「扫码」建立 P2P 连接');
@@ -2327,6 +2606,14 @@ export default function App() {
         dc.send(JSON.stringify({ type: 'file_meta', name: file.name, size: file.size }));
         let offset = 0;
         while (offset < file.size) {
+          if (abortTxRef.current) {
+            try {
+              dc.send(JSON.stringify({ type: 'file_cancel', offerId }));
+            } catch {
+              // ignore
+            }
+            throw new Error('已取消发送');
+          }
           if (dc.bufferedAmount > HIGH_WATERMARK) {
             await new Promise<void>((resolve) => {
               const onLow = () => {
@@ -2391,6 +2678,7 @@ export default function App() {
   };
 
   const sendNativePathsViaWebRtc = async (paths: string[], targetDisplayName?: string) => {
+    abortTxRef.current = false;
     const dc = dcRef.current;
     if (!dc || dc.readyState !== 'open') {
       showToast('WebRTC 尚未连接', 'error');
@@ -2472,6 +2760,14 @@ export default function App() {
         dc.send(JSON.stringify({ type: 'file_meta', name: f.name, size: f.size }));
         let offset = 0;
         while (offset < f.size) {
+          if (abortTxRef.current) {
+            try {
+              dc.send(JSON.stringify({ type: 'file_cancel', offerId }));
+            } catch {
+              // ignore
+            }
+            throw new Error('已取消发送');
+          }
           if (dc.bufferedAmount > HIGH_WATERMARK) {
             await new Promise<void>((resolve) => {
               const onLow = () => {
@@ -2541,8 +2837,22 @@ export default function App() {
   const sendDroppedNativePathsToTarget = async (target: DropTargetDevice, paths: string[]) => {
     if (paths.length === 0 || sendingBusy) return;
     if (target.kind === 'webrtc') {
+      if (!rtcPeerVerified) {
+        if (rtcPinModal) {
+          showToast('首次通过扫码/链接连接该设备，请先确认 4 位安全验证码', 'info');
+        }
+        return;
+      }
       await sendNativePathsViaWebRtc(paths, target.displayName);
       return;
+    }
+    if (!target.trusted) {
+      const targetPeerObj = peers.find((p) => p.peer_id === target.peerId);
+      if (targetPeerObj) {
+        showToast(`首次连接 ${target.displayName}，请先完成 4 位安全验证码核对`, 'info');
+        await handlePeerCardClick(targetPeerObj);
+        return;
+      }
     }
     const statRes = await fetch(`${API_BASE}/ipc/native.stat_paths`, {
       method: 'POST',
@@ -2628,8 +2938,20 @@ export default function App() {
   const sendDroppedDomFilesToTarget = async (target: DropTargetDevice, files: File[]) => {
     if (files.length === 0 || sendingBusy) return;
     if (target.kind === 'webrtc') {
+      if (!rtcPeerVerified) {
+        showToast('首次通过扫码/链接连接该设备，请先确认 4 位安全验证码', 'info');
+        return;
+      }
       await sendFilesViaWebRtc(files, target.displayName);
       return;
+    }
+    if (!target.trusted) {
+      const targetPeerObj = peers.find((p) => p.peer_id === target.peerId);
+      if (targetPeerObj) {
+        showToast(`首次连接 ${target.displayName}，请先完成 4 位安全验证码核对`, 'info');
+        await handlePeerCardClick(targetPeerObj);
+        return;
+      }
     }
     setTargetPeer(target.peerId);
     setSendMode('lan');
@@ -2681,7 +3003,26 @@ export default function App() {
 
   useEffect(() => {
     let domDepth = 0;
+    let lastDragPos = { x: 0, y: 0 };
     const resolveHoveredKey = (x: number, y: number): string | null => {
+      const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-drop-peer-key]'));
+      const pad = 6;
+      let bestKey: string | null = null;
+      let bestDist = Infinity;
+      for (const card of cards) {
+        const rect = card.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        if (x >= rect.left - pad && x <= rect.right + pad && y >= rect.top - pad && y <= rect.bottom + pad) {
+          const cx = (rect.left + rect.right) / 2;
+          const cy = (rect.top + rect.bottom) / 2;
+          const dist = Math.hypot(x - cx, y - cy);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestKey = card.getAttribute('data-drop-peer-key');
+          }
+        }
+      }
+      if (bestKey) return bestKey;
       const el = document.elementFromPoint(x, y) as HTMLElement | null;
       const card = el?.closest('[data-drop-peer-key]') as HTMLElement | null;
       return card?.getAttribute('data-drop-peer-key') || null;
@@ -2699,6 +3040,7 @@ export default function App() {
       if (!detail) return;
       const x = detail.x ?? 0;
       const y = detail.y ?? 0;
+      lastDragPos = { x, y };
       if (detail.phase === 'enter') {
         const paths = Array.isArray(detail.paths) ? detail.paths : [];
         const fileNames = paths.map((p) => p.split(/[/\\]/).pop() || p);
@@ -2709,10 +3051,18 @@ export default function App() {
           fileNames,
           hoveredKey: resolveHoveredKey(x, y),
         });
+        window.requestAnimationFrame(() => {
+          const hk = resolveHoveredKey(lastDragPos.x, lastDragPos.y);
+          setFileDragOverlay((prev) =>
+            prev.active && prev.mode === 'native' && prev.hoveredKey !== hk
+              ? { ...prev, hoveredKey: hk }
+              : prev,
+          );
+        });
       } else if (detail.phase === 'over') {
         const hk = resolveHoveredKey(x, y);
         setFileDragOverlay((prev) =>
-          prev.active ? { ...prev, hoveredKey: hk } : prev,
+          prev.active ? (prev.hoveredKey === hk ? prev : { ...prev, hoveredKey: hk }) : prev,
         );
       } else if (detail.phase === 'leave') {
         setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
@@ -2809,6 +3159,10 @@ export default function App() {
     if (stagedFiles.length === 0 || sendingBusy) return;
 
     if (sendMode === 'webrtc') {
+      if (!rtcPeerVerified) {
+        showToast('首次通过扫码/链接连接该设备，请先确认 4 位安全验证码', 'info');
+        return;
+      }
       const files = stagedFiles.map((s) => s.file);
       const ok = await sendFilesViaWebRtc(files);
       if (ok) {
@@ -2883,7 +3237,7 @@ export default function App() {
       });
       setTab('receiving');
     }
-    await fetch(`${API_BASE}/ipc/cmd_respond_incoming_offer`, {
+    const respRes = await fetch(`${API_BASE}/ipc/cmd_respond_incoming_offer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2891,10 +3245,69 @@ export default function App() {
         accept,
         trust_permanently: trustPermanently,
       }),
-    });
+    })
+      .then((r) => r.json())
+      .catch(() => null);
+    if (accept && !offer.pair_only && respRes?.data?.resolved_offer === false) {
+      setActiveReceive((prev) =>
+        prev?.id === offer.offer_id
+          ? {
+              ...prev,
+              status: 'failed',
+              speedMbps: 0,
+              speedLabel: '发送端已取消',
+              completedAtMs: Date.now(),
+            }
+          : prev,
+      );
+      showToast('发送端已取消传输或连接已断开', 'error');
+    }
     if (offer.pair_only) {
       setToast(accept ? `已完成与 ${offer.sender_name} 的核对配对` : '已拒绝首次核对请求');
     }
+    await loadAll();
+  };
+
+  const cancelActiveTransfer = async () => {
+    const cur = activeReceiveRef.current;
+    if (!cur) return;
+    abortTxRef.current = true;
+    for (const [offerId, waiter] of Array.from(rtcAcceptWaitersRef.current.entries())) {
+      rtcAcceptWaitersRef.current.delete(offerId);
+      waiter(false);
+    }
+    if (cur.source === 'lan') {
+      await fetch(`${API_BASE}/ipc/transfer.stream.abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offer_id: cur.id }),
+      }).catch(() => {});
+    } else if (cur.source === 'webrtc') {
+      try {
+        if (dcRef.current?.readyState === 'open') {
+          dcRef.current.send(JSON.stringify({ type: 'file_cancel', offerId: cur.id }));
+        }
+      } catch {
+        // ignore
+      }
+      rxFileRef.current = null;
+      rxBatchRef.current = null;
+      lastRtcRxAtRef.current = 0;
+    }
+    setSendingBusy(false);
+    setSendProgressText('');
+    setActiveReceive((prev) =>
+      prev && prev.id === cur.id
+        ? {
+            ...prev,
+            status: 'failed',
+            speedMbps: 0,
+            speedLabel: cur.direction === 'send' ? '已取消发送' : '已停止接收',
+            completedAtMs: Date.now(),
+          }
+        : prev,
+    );
+    showToast(cur.direction === 'send' ? '已取消发送' : '已停止接收', 'info');
     await loadAll();
   };
 
@@ -2908,6 +3321,7 @@ export default function App() {
       );
     }
     if (accept) {
+      lastRtcRxAtRef.current = performance.now();
       const summary =
         offer.files.length === 1
           ? offer.files[0].name
@@ -3011,6 +3425,99 @@ export default function App() {
               <span className="clay-icon-badge butter"><SvgClipboard size={17} /></span>
               <span>剪切板</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {peerContextMenu && (
+        <div
+          style={{ position: 'fixed', inset: 0, zIndex: 104 }}
+          onClick={() => setPeerContextMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setPeerContextMenu(null);
+          }}
+        >
+          <div
+            className="peer-context-menu"
+            data-testid="desk-peer-context-menu"
+            style={{
+              left: peerContextMenu.x,
+              top: peerContextMenu.y,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="peer-context-header">
+              {getPeerDisplayTitle(peerContextMenu.peer)} · {peerContextMenu.isOnline ? '在线' : '不在线'}
+            </div>
+            <button
+              type="button"
+              className="peer-context-item"
+              data-testid="desk-ctx-edit-peer"
+              onClick={() => {
+                const target = peerContextMenu.peer;
+                setPeerContextMenu(null);
+                setRemarkModalPeer(target);
+                setRemarkInput(target.remark || '');
+              }}
+            >
+              <span>编辑备注</span>
+            </button>
+            {(!peerContextMenu.isOnline ||
+              trustedPeers.some((tp) => tp.peer_id === peerContextMenu.peer.peer_id)) && (
+              <button
+                type="button"
+                className="peer-context-item danger"
+                data-testid="desk-ctx-delete-peer"
+                onClick={() => void deletePeerById(peerContextMenu.peer)}
+              >
+                <span>删除设备</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {rtcPinModal && (
+        <div className="modal-backdrop" data-testid="desk-rtc-tofu-modal">
+          <div className="modal-panel">
+            <h3 style={{ margin: '0 0 6px' }}>首次扫码/链接安全验证码核对</h3>
+            <p style={{ margin: '0 0 10px', color: 'var(--muted)', fontSize: 13 }}>
+              首次通过 WebRTC 连接 <strong>{rtcPinModal.peerName}</strong>：请确认两端屏幕显示相同 4 位验证码后再信任通讯
+            </p>
+            <div className="pin-tiles">
+              {rtcPinModal.pinDigits.map((d, idx) => (
+                <div key={idx} className="pin-tile">
+                  {d}
+                </div>
+              ))}
+            </div>
+            <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--muted)', marginBottom: 14 }}>
+              {rtcPinModal.localConfirmed
+                ? '✓ 本端已确认，正在等待对端点击确认…'
+                : rtcPinModal.remoteConfirmed
+                  ? '✓ 对端已确认一致，请点击下方按钮完成验证'
+                  : '请双方核对一致后点击确认'}
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="pill-btn danger"
+                data-testid="desk-rtc-pin-reject-btn"
+                onClick={() => void respondRtcPinConfirm(false)}
+              >
+                拒绝并断开
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="desk-rtc-pin-accept-btn"
+                disabled={rtcPinModal.localConfirmed}
+                onClick={() => void respondRtcPinConfirm(true)}
+              >
+                {rtcPinModal.localConfirmed ? '等待对方确认…' : '核对一致并永久信任'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -3269,8 +3776,22 @@ export default function App() {
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--accent)' }}>查看详情 ›</span>
-              {!isBusy && (
+              {isBusy ? (
                 <button
+                  type="button"
+                  className="pill-btn danger"
+                  data-testid="desk-cancel-transfer-btn"
+                  style={{ padding: '4px 10px', fontSize: 12 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void cancelActiveTransfer();
+                  }}
+                >
+                  {isSend ? '取消发送' : '停止接收'}
+                </button>
+              ) : (
+                <button
+                  type="button"
                   className="pill-btn"
                   style={{ padding: '4px 10px', fontSize: 12, background: 'rgba(255,255,255,0.85)' }}
                   onClick={(e) => {
@@ -3294,7 +3815,11 @@ export default function App() {
       })()}
 
       {/* Full-window drag-to-send centered online device grid */}
-      {fileDragOverlay.active && (
+      {fileDragOverlay.active && (() => {
+        const hoveredTarget = fileDragOverlay.hoveredKey
+          ? onlineDropTargets.find((t) => t.key === fileDragOverlay.hoveredKey) || null
+          : null;
+        return (
         <div
           className="file-drop-overlay"
           data-testid="desk-file-drop-overlay"
@@ -3304,11 +3829,29 @@ export default function App() {
         >
           <div className="file-drop-sheet" onClick={(e) => e.stopPropagation()}>
             <h2 style={{ margin: '0 0 6px' }}>拖放文件到设备卡片上直接发送</h2>
-            <div style={{ fontSize: 13, color: 'var(--muted)' }}>
-              {fileDragOverlay.fileNames.length > 0
-                ? `待发送：${fileDragOverlay.fileNames.slice(0, 3).join('、')}${fileDragOverlay.fileNames.length > 3 ? ` 等 ${fileDragOverlay.fileNames.length} 项` : ''}`
-                : '松手前将文件悬停在下方任意在线设备卡片上即可立即发出'}
-            </div>
+            {hoveredTarget ? (
+              <div
+                data-testid="desk-drop-hover-hint"
+                style={{
+                  display: 'inline-block',
+                  margin: '4px 0 6px',
+                  padding: '6px 14px',
+                  borderRadius: 9999,
+                  background: 'var(--accent)',
+                  color: '#fff',
+                  fontSize: 13,
+                  fontWeight: 800,
+                }}
+              >
+                ✓ 松开鼠标立即发送给：{hoveredTarget.displayName}
+              </div>
+            ) : (
+              <div style={{ fontSize: 13, color: 'var(--muted)' }}>
+                {fileDragOverlay.fileNames.length > 0
+                  ? `待发送：${fileDragOverlay.fileNames.slice(0, 3).join('、')}${fileDragOverlay.fileNames.length > 3 ? ` 等 ${fileDragOverlay.fileNames.length} 项` : ''}`
+                  : '松手前将文件悬停在下方任意在线设备卡片上即可立即发出'}
+              </div>
+            )}
 
             {onlineDropTargets.length === 0 ? (
               <div style={{ padding: '36px 16px', color: 'var(--muted)', fontSize: 14 }}>
@@ -3339,7 +3882,16 @@ export default function App() {
                       <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--accent)' }}>
                         {target.subtitle}
                       </span>
-                      <span style={{ fontSize: 11, color: isHovered ? 'var(--accent)' : 'var(--muted)' }}>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: isHovered ? 800 : 500,
+                          padding: isHovered ? '3px 10px' : '0',
+                          borderRadius: 9999,
+                          background: isHovered ? 'var(--accent)' : 'transparent',
+                          color: isHovered ? '#fff' : 'var(--muted)',
+                        }}
+                      >
                         {isHovered ? '松手立即发送给此设备' : '拖放到这里'}
                       </span>
                     </div>
@@ -3349,7 +3901,8 @@ export default function App() {
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Manual Public IP (IPv4 / IPv6) Configuration Modal */}
       {showManualPublicIpModal && (
@@ -3796,9 +4349,9 @@ export default function App() {
                           device_type: rtcPeer?.device_type || 'desktop',
                           fingerprint: rtcPeer?.fingerprint,
                           transport: 'webrtc',
-                          network_hint: 'WebRTC · 在线直连',
-                          trust_level: 'verified_session',
-                          accent_hex: '#D0F0DC',
+                          network_hint: rtcPeerVerified ? 'WebRTC · 在线直连' : 'WebRTC · 待核对验证码',
+                          trust_level: rtcPeerVerified ? 'trusted_permanent' : 'unverified',
+                          accent_hex: rtcPeerVerified ? '#D0F0DC' : '#DBEAFE',
                           online: true,
                         },
                       ]
@@ -3862,6 +4415,12 @@ export default function App() {
                               return;
                             }
                             if (p.transport === 'webrtc') {
+                              if (!rtcPeerVerified) {
+                                if (rtcPinModal) {
+                                  showToast('首次连接该设备，请先在弹窗中确认 4 位安全验证码', 'info');
+                                }
+                                return;
+                              }
                               setSendMode('webrtc');
                               stageFileRef.current?.click();
                               return;
@@ -3876,6 +4435,16 @@ export default function App() {
                               role="button"
                               tabIndex={0}
                               onClick={(e) => onTapPeer(e.currentTarget.getBoundingClientRect())}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setPeerContextMenu({
+                                  peer: p,
+                                  isOnline,
+                                  x: Math.min(e.clientX, window.innerWidth - 205),
+                                  y: Math.min(e.clientY, window.innerHeight - 135),
+                                });
+                              }}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
@@ -3915,18 +4484,34 @@ export default function App() {
                                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                       {p.remark?.trim() ? `${p.display_name} · ` : ''}编号 {p.peer_id.slice(0, 12)}
                                     </span>
-                                    <button
-                                      type="button"
-                                      className="pill-btn"
-                                      style={{ padding: '2px 8px', fontSize: 11, background: 'var(--bg-soft)' }}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setRemarkModalPeer(p);
-                                        setRemarkInput(p.remark || '');
-                                      }}
-                                    >
-                                      备注
-                                    </button>
+                                    <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                                      <button
+                                        type="button"
+                                        className="pill-btn"
+                                        style={{ padding: '2px 8px', fontSize: 11, background: 'var(--bg-soft)' }}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setRemarkModalPeer(p);
+                                          setRemarkInput(p.remark || '');
+                                        }}
+                                      >
+                                        备注
+                                      </button>
+                                      {!isOnline && (
+                                        <button
+                                          type="button"
+                                          className="pill-btn danger"
+                                          data-testid={`desk-peer-delete-${p.peer_id}`}
+                                          style={{ padding: '2px 8px', fontSize: 11 }}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void deletePeerById(p);
+                                          }}
+                                        >
+                                          删除
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
                                   {peerViewMode === 'grid' && (
                                     <div style={{ fontSize: 11, color: !isOnline ? '#94a3b8' : hasErr ? '#dc2626' : 'var(--muted)', marginTop: 4 }}>
@@ -4352,8 +4937,36 @@ export default function App() {
 
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
             <button className="pill-btn" onClick={() => setTab('home')}>
-              {isSend ? '返回主页（后台继续发送）' : '返回主页（后台继续接收）'}
+              {activeReceive.status === 'completed' || activeReceive.status === 'failed'
+                ? '返回主页'
+                : isSend
+                  ? '返回主页（后台继续发送）'
+                  : '返回主页（后台继续接收）'}
             </button>
+            {(activeReceive.status === 'sending' ||
+              activeReceive.status === 'receiving' ||
+              activeReceive.status === 'waiting_accept') && (
+              <button
+                type="button"
+                className="pill-btn danger"
+                data-testid="desk-cancel-transfer-btn"
+                onClick={() => void cancelActiveTransfer()}
+              >
+                {isSend ? '取消发送' : '停止接收'}
+              </button>
+            )}
+            {(activeReceive.status === 'completed' || activeReceive.status === 'failed') && (
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => {
+                  setActiveReceive(null);
+                  setTab('home');
+                }}
+              >
+                关闭记录
+              </button>
+            )}
             {activeReceive.savedPath && (
               <button
                 className="pill-btn primary"
@@ -4538,6 +5151,7 @@ export default function App() {
             <input
               className="desk-input"
               data-testid="desk-join-input"
+              disabled={joiningExternal}
               value={externalUrl}
               onChange={(e) => setExternalUrl(e.target.value)}
               placeholder="粘贴加密配对链接 whoosh://pair?r=...&ep=...#key=..."
@@ -4546,10 +5160,28 @@ export default function App() {
             <button
               className="pill-btn primary"
               data-testid="desk-join-btn"
+              disabled={joiningExternal}
               onClick={() => void joinExternalUrl()}
             >
-              解密并自动测试连接
+              {joiningExternal ? (
+                <>
+                  <span className="inline-spinner" aria-hidden="true" />
+                  <span>正在解密并自动测试连接…</span>
+                </>
+              ) : (
+                '解密并自动测试连接'
+              )}
             </button>
+            {joiningExternal && (
+              <div
+                className="origin-hint-box"
+                data-testid="desk-join-loading"
+                style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10 }}
+              >
+                <span className="inline-spinner" aria-hidden="true" style={{ color: 'var(--accent)', marginRight: 0 }} />
+                <span>正在解密配对链接并逐个探测候选网络地址，请稍候…</span>
+              </div>
+            )}
           </div>
         </div>
         </div>
@@ -5288,6 +5920,14 @@ export default function App() {
                         return;
                       }
                       const offerId = String(startRes.data.offer_id || '');
+    if (abortTxRef.current) {
+      await fetch(`${API_BASE}/ipc/transfer.stream.abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offer_id: offerId }),
+      }).catch(() => {});
+      throw new Error('已取消发送');
+    }
                       const SLICE_SIZE = 4 * 1024 * 1024;
                       try {
                         let offset = 0;
@@ -5976,6 +6616,16 @@ export default function App() {
                 <div
                   key={tp.peer_id}
                   className={stateMeta.stateClass}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPeerContextMenu({
+                      peer: liveMatch || tp,
+                      isOnline: isTpOnline,
+                      x: Math.min(e.clientX, window.innerWidth - 205),
+                      y: Math.min(e.clientY, window.innerHeight - 135),
+                    });
+                  }}
                   style={{
                     background: isTpOnline ? '#fff' : '#f1f5f9',
                     borderRadius: 16,
@@ -6044,6 +6694,15 @@ export default function App() {
                       }}
                     >
                       吊销信任
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn danger"
+                      data-testid={`desk-settings-delete-${tp.peer_id}`}
+                      style={{ padding: '6px 12px', fontSize: 12 }}
+                      onClick={() => void deletePeerById(tp)}
+                    >
+                      删除设备
                     </button>
                   </div>
                 </div>
