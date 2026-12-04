@@ -367,6 +367,8 @@ pub struct TransferOfferHeader {
     pub sender_device_type: Option<String>,
     #[serde(default)]
     pub chat_attachment: bool,
+    #[serde(default)]
+    pub kvm_drag_drop: bool,
 }
 
 /// Line-delimited JSON decision returned by the receiver (with optional resume offset per item_id).

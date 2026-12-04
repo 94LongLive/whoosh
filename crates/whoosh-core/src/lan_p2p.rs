@@ -851,6 +851,7 @@ impl WhooshCoreNode {
                     sender_tcp_port: self.tcp_port,
                     sender_device_type: Some("desktop".into()),
                     chat_attachment: false,
+                    kvm_drag_drop: false,
                 };
                 tokio::spawn(async move {
                     let ok = match TcpStream::connect(target_addr).await {
@@ -966,7 +967,12 @@ impl WhooshCoreNode {
             }
             if matches!(
                 kind,
-                "kvm_probe" | "kvm_arrange_offer" | "kvm_arrange_response" | "kvm_session_stop"
+                "kvm_probe"
+                    | "kvm_arrange_offer"
+                    | "kvm_arrange_response"
+                    | "kvm_session_stop"
+                    | "kvm_clipboard_sync"
+                    | "kvm_clipboard_pull"
             ) {
                 let kind_owned = kind.to_string();
                 let reply = self.handle_incoming_kvm_packet(&kind_owned, val, addr.ip().to_string());
@@ -1136,9 +1142,20 @@ impl WhooshCoreNode {
             format!("{} 等 {} 项文件", first_file.file_name, offer.files.len())
         };
 
-        let need_prompt = !(offer.chat_attachment && is_trusted)
+        let kvm_drag_active = offer.kvm_drag_drop
+            && self
+                .kvm_session
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .map(|s| s.status == "active" && s.peer_id == offer.sender_peer_id)
+                })
+                .unwrap_or(false);
+        let need_prompt = !kvm_drag_active
+            && !(offer.chat_attachment && is_trusted)
             && (!is_trusted || self.require_accept_for_trusted.load(Ordering::Relaxed));
-        let accepted = if prefs.dnd_enabled && !is_trusted {
+        let accepted = if prefs.dnd_enabled && !is_trusted && !kvm_drag_active {
             false
         } else if !need_prompt {
             true
@@ -1200,7 +1217,22 @@ impl WhooshCoreNode {
             written: u64,
         }
 
-        let inbox_dir = Path::new(&prefs.save_dir);
+        let mut used_desktop = false;
+        let desktop_dir_opt = if offer.kvm_drag_drop && !cfg!(test) {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join("Desktop"))
+                .filter(|d| d.is_dir())
+        } else {
+            None
+        };
+        let inbox_dir_owned = match desktop_dir_opt {
+            Some(d) => {
+                used_desktop = true;
+                d
+            }
+            None => std::path::PathBuf::from(&prefs.save_dir),
+        };
+        let inbox_dir = inbox_dir_owned.as_path();
         let _ = std::fs::create_dir_all(inbox_dir);
 
         let mut items: HashMap<u32, IncomingItemState> = HashMap::new();
@@ -1434,6 +1466,7 @@ impl WhooshCoreNode {
 
         let mut all_verified = true;
         let mut last_digest = String::new();
+        let mut saved_paths: Vec<std::path::PathBuf> = Vec::new();
         let multi = items.len() > 1;
         for f in &offer.files {
             let Some(mut st) = items.remove(&f.item_id) else {
@@ -1455,6 +1488,7 @@ impl WhooshCoreNode {
 
             let final_path = resolve_non_colliding_path(inbox_dir, &st.safe_name);
             tokio::fs::rename(&st.temp_path, &final_path).await?;
+            saved_paths.push(final_path.clone());
             let _ = self.store.delete_checkpoint(&offer.offer_id, f.item_id);
             let rec_id = if multi {
                 format!("{}_{}", offer.offer_id, f.item_id)
@@ -1486,6 +1520,22 @@ impl WhooshCoreNode {
                 received_bytes: st.written,
             };
             let _ = self.store.add_transfer(&rec);
+        }
+
+        if offer.kvm_drag_drop && all_verified && !saved_paths.is_empty() {
+            #[cfg(target_os = "macos")]
+            if !cfg!(test) && saved_paths.len() == 1 {
+                let path_str = saved_paths[0].to_string_lossy().replace('"', "\\\"");
+                let script = format!("set the clipboard to POSIX file \"{path_str}\"");
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .spawn();
+            }
+            self.push_system_alert(format!(
+                "跨屏拖入已送达{}：{}（可直接 Cmd+V 粘贴）",
+                if used_desktop { "桌面" } else { "接收目录" },
+                files_summary
+            ));
         }
 
         self.active_transfer.remove(&offer.offer_id);
@@ -1603,6 +1653,63 @@ impl WhooshCoreNode {
         .await
     }
 
+    pub async fn send_kvm_drag_files_to_peer(
+        self: &Arc<Self>,
+        peer_id: &str,
+        file_paths: Vec<std::path::PathBuf>,
+    ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for p in file_paths {
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(bytes) = tokio::fs::read(&p).await {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_string();
+                files.push((name, bytes));
+            }
+        }
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (target_addr, peer_name) = self
+            .live_peers
+            .get(peer_id)
+            .and_then(|e| {
+                let addr = format!("{}:{}", e.device.ip_addr, e.device.tcp_port)
+                    .parse::<SocketAddr>()
+                    .ok()?;
+                Some((addr, e.device.display_name.clone()))
+            })
+            .or_else(|| {
+                self.kvm_session.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|s| s.peer_id == peer_id)
+                        .and_then(|s| {
+                            let addr = format!("{}:{}", s.peer_ip, s.peer_tcp_port)
+                                .parse::<SocketAddr>()
+                                .ok()?;
+                            Some((addr, s.peer_name.clone()))
+                        })
+                })
+            })
+            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+
+        self.send_batch_bytes_with_offer_id_flags(
+            target_addr,
+            peer_id,
+            &peer_name,
+            format!("kvmdrag_{}", Uuid::new_v4().simple()),
+            files,
+            false,
+            true,
+        )
+        .await
+    }
+
     pub async fn send_batch_bytes_with_offer_id_ext(
         &self,
         target_addr: SocketAddr,
@@ -1611,6 +1718,28 @@ impl WhooshCoreNode {
         offer_id: String,
         files: Vec<(String, Vec<u8>)>,
         chat_attachment: bool,
+    ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        self.send_batch_bytes_with_offer_id_flags(
+            target_addr,
+            target_peer_id,
+            target_peer_name,
+            offer_id,
+            files,
+            chat_attachment,
+            false,
+        )
+        .await
+    }
+
+    pub async fn send_batch_bytes_with_offer_id_flags(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        offer_id: String,
+        files: Vec<(String, Vec<u8>)>,
+        chat_attachment: bool,
+        kvm_drag_drop: bool,
     ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
         if files.is_empty() {
             return Ok(Vec::new());
@@ -1646,6 +1775,7 @@ impl WhooshCoreNode {
             sender_tcp_port: self.tcp_port,
             sender_device_type: Some("desktop".into()),
             chat_attachment,
+            kvm_drag_drop,
         };
 
         let stream = match TcpStream::connect(target_addr).await {

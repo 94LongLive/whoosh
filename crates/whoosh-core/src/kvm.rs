@@ -676,8 +676,100 @@ impl WhooshCoreNode {
                 }
                 serde_json::json!({ "ok": true })
             }
+            "kvm_clipboard_sync" => {
+                let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if !text.is_empty() {
+                    write_local_clipboard_text(text);
+                }
+                serde_json::json!({ "ok": true })
+            }
+            "kvm_clipboard_pull" => {
+                let text = read_local_clipboard_text();
+                serde_json::json!({ "ok": true, "text": text })
+            }
             _ => serde_json::json!({ "ok": false, "error": "UNKNOWN_KVM_PACKET" }),
         }
+    }
+
+    pub async fn push_kvm_clipboard_to_peer(self: &Arc<Self>, peer_id: &str) {
+        let text = read_local_clipboard_text();
+        if text.is_empty() || text.len() > 64 * 1024 {
+            return;
+        }
+        let addr_opt: Option<SocketAddr> = self
+            .live_peers
+            .get(peer_id)
+            .and_then(|e| format!("{}:{}", e.device.ip_addr, e.device.tcp_port).parse().ok())
+            .or_else(|| {
+                self.kvm_session.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|s| s.peer_id == peer_id)
+                        .and_then(|s| format!("{}:{}", s.peer_ip, s.peer_tcp_port).parse().ok())
+                })
+            });
+        if let Some(addr) = addr_opt {
+            let pkt = serde_json::json!({
+                "packet_kind": "kvm_clipboard_sync",
+                "text": text,
+            });
+            let _ = send_tcp_json_line(addr, &pkt, Duration::from_millis(800)).await;
+        }
+    }
+
+    pub async fn pull_kvm_clipboard_from_peer(self: &Arc<Self>, peer_id: &str) {
+        let addr_opt: Option<SocketAddr> = self
+            .live_peers
+            .get(peer_id)
+            .and_then(|e| format!("{}:{}", e.device.ip_addr, e.device.tcp_port).parse().ok())
+            .or_else(|| {
+                self.kvm_session.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|s| s.peer_id == peer_id)
+                        .and_then(|s| format!("{}:{}", s.peer_ip, s.peer_tcp_port).parse().ok())
+                })
+            });
+        if let Some(addr) = addr_opt {
+            let pkt = serde_json::json!({ "packet_kind": "kvm_clipboard_pull" });
+            if let Ok(reply) = send_tcp_json_line(addr, &pkt, Duration::from_millis(800)).await {
+                if let Some(text) = reply.get("text").and_then(|v| v.as_str()) {
+                    if !text.is_empty() && text.len() <= 64 * 1024 {
+                        write_local_clipboard_text(text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_local_clipboard_text() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("pbpaste").output() {
+            if out.status.success() {
+                return String::from_utf8_lossy(&out.stdout).to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn write_local_clipboard_text(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
     }
 }
 

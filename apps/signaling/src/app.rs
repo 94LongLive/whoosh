@@ -33,7 +33,7 @@ use whoosh_hwlink::{
 use whoosh_kvm::{
     check_accessibility_permission, open_accessibility_settings, primary_display_logical_bounds,
     probe_local_kvm_layout, validate_kvm_layout, KvmControllerConfig, KvmControllerEngine,
-    KvmLayoutConfig, KvmRelayClient, KvmRelayServer, OsInputSink, ScreenRect,
+    KvmControllerEvent, KvmLayoutConfig, KvmRelayClient, KvmRelayServer, OsInputSink, ScreenRect,
 };
 use whoosh_protocol::{
     decrypt_signal_payload, encrypt_signal_payload, ApiResponse, KvmDatagram, LanBeaconPacket,
@@ -176,7 +176,8 @@ impl AppState {
                                 })
                                 .unwrap_or((1920, 1080))
                         });
-                    let engine = KvmControllerEngine::start(
+                    let (event_tx, event_rx) = std::sync::mpsc::channel::<KvmControllerEvent>();
+                    let engine = KvmControllerEngine::start_with_events(
                         KvmControllerConfig {
                             target_udp_addr,
                             placement: sess.placement.clone(),
@@ -185,7 +186,51 @@ impl AppState {
                             remote_height: rh,
                         },
                         self.kvm_tx_packets.clone(),
+                        Some(event_tx),
                     );
+                    let bridge_core = self.core.clone();
+                    let bridge_peer_id = sess.peer_id.clone();
+                    let bridge_peer_name = sess.peer_name.clone();
+                    let bridge_clipboard = sess.clipboard_sync;
+                    let rt_handle = tokio::runtime::Handle::current();
+                    tokio::task::spawn_blocking(move || {
+                        while let Ok(ev) = event_rx.recv() {
+                            let core = bridge_core.clone();
+                            let peer_id = bridge_peer_id.clone();
+                            let peer_name = bridge_peer_name.clone();
+                            rt_handle.spawn(async move {
+                                match ev {
+                                    KvmControllerEvent::EnteredRemote { dragging_left } => {
+                                        if dragging_left {
+                                            let files = probe_macos_finder_selected_files().await;
+                                            if !files.is_empty() {
+                                                match core
+                                                    .send_kvm_drag_files_to_peer(&peer_id, files)
+                                                    .await
+                                                {
+                                                    Ok(recs) if !recs.is_empty() => {
+                                                        core.push_system_alert(format!(
+                                                            "已跨屏发送 {} 个拖放文件至 {} 桌面（可直接 Cmd+V 粘贴）",
+                                                            recs.len(),
+                                                            peer_name
+                                                        ));
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        } else if bridge_clipboard {
+                                            core.push_kvm_clipboard_to_peer(&peer_id).await;
+                                        }
+                                    }
+                                    KvmControllerEvent::ExitedRemoteToLocal => {
+                                        if bridge_clipboard {
+                                            core.pull_kvm_clipboard_from_peer(&peer_id).await;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
                     *guard = Some((sess.session_id, engine));
                 }
             }
@@ -1661,6 +1706,36 @@ async fn kvm_session_stop_handler(State(state): State<Arc<AppState>>, bytes: Byt
 async fn kvm_open_accessibility_handler() -> Response {
     let opened = open_accessibility_settings();
     Json(ApiResponse::ok(json!({ "opened": opened }))).into_response()
+}
+
+async fn probe_macos_finder_selected_files() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"tell application "Finder"
+set sel to selection
+set out to ""
+repeat with f in sel
+set out to out & (POSIX path of (f as alias)) & linefeed
+end repeat
+return out
+end tell"#;
+        let fut = tokio::process::Command::new("osascript")
+            .args(["-e", script])
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(1500), fut).await {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                return text
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[derive(Deserialize)]

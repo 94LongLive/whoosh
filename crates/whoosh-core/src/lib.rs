@@ -325,6 +325,7 @@ mod tests {
                 sender_tcp_port: 0,
                 sender_device_type: None,
                 chat_attachment: false,
+                kvm_drag_drop: false,
             };
             let mut line = serde_json::to_vec(&offer).unwrap();
             line.push(b'\n');
@@ -712,5 +713,73 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"peer_invited_1".to_string()));
         assert!(ids.contains(&"peer_invited_2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn kvm_drag_files_auto_accepts_during_active_session_without_tofu_prompt() {
+        use std::sync::atomic::Ordering;
+
+        let tmp_src = std::env::temp_dir().join(format!("whoosh_kvmdrag_src_{}", Uuid::new_v4()));
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_kvmdrag_rx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_src).unwrap();
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let drag_file = tmp_src.join("drag_me.txt");
+        std::fs::write(&drag_file, b"cross-screen-drag-payload-123").unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let mut prefs_b = s_b.get_prefs().unwrap();
+        prefs_b.save_dir = tmp_rx.to_string_lossy().to_string();
+        s_b.save_prefs(&prefs_b).unwrap();
+
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        node_b.require_accept_for_trusted.store(true, Ordering::Relaxed);
+        let id_b = s_b.get_identity().unwrap();
+
+        node_a.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Controlled B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        node_a.kvm_service_enabled.store(true, Ordering::Relaxed);
+        node_b.kvm_service_enabled.store(true, Ordering::Relaxed);
+        node_b.kvm_udp_port.store(49199, Ordering::Relaxed);
+
+        let offer = node_a
+            .send_kvm_arrange_offer(&id_b.peer_id, "left".into(), vec![], true, 80)
+            .await
+            .unwrap();
+        let _ = node_b
+            .respond_kvm_arrange_offer(&offer.session_id, true, None)
+            .await
+            .unwrap();
+
+        let recs = node_a
+            .send_kvm_drag_files_to_peer(&id_b.peer_id, vec![drag_file.clone()])
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].status, TransferStatus::Completed);
+        assert!(node_b.list_pending_offers().is_empty());
+
+        let rx_hist = s_b.list_transfers().unwrap();
+        assert_eq!(rx_hist.len(), 1);
+        let written = std::fs::read(rx_hist[0].saved_path.as_ref().unwrap()).unwrap();
+        assert_eq!(written, b"cross-screen-drag-payload-123");
+
+        let _ = std::fs::remove_dir_all(&tmp_src);
+        let _ = std::fs::remove_dir_all(&tmp_rx);
     }
 }

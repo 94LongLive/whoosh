@@ -381,6 +381,12 @@ pub struct KvmControllerConfig {
     pub remote_height: i32,
 }
 
+#[derive(Debug, Clone)]
+pub enum KvmControllerEvent {
+    EnteredRemote { dragging_left: bool },
+    ExitedRemoteToLocal,
+}
+
 pub struct KvmControllerEngine {
     running: Arc<AtomicBool>,
     remote_active: Arc<AtomicBool>,
@@ -391,6 +397,14 @@ pub struct KvmControllerEngine {
 
 impl KvmControllerEngine {
     pub fn start(cfg: KvmControllerConfig, tx_packets: Arc<AtomicU64>) -> Self {
+        Self::start_with_events(cfg, tx_packets, None)
+    }
+
+    pub fn start_with_events(
+        cfg: KvmControllerConfig,
+        tx_packets: Arc<AtomicU64>,
+        event_tx: Option<std::sync::mpsc::Sender<KvmControllerEvent>>,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let remote_active = Arc::new(AtomicBool::new(false));
         let permission_denied = Arc::new(AtomicBool::new(false));
@@ -403,12 +417,12 @@ impl KvmControllerEngine {
             let pd = permission_denied.clone();
             let mo = mouse_only.clone();
             Some(std::thread::spawn(move || {
-                macos_hid::run_controller_tap(cfg, r, ra, pd, mo, tx_packets);
+                macos_hid::run_controller_tap(cfg, r, ra, pd, mo, tx_packets, event_tx);
             }))
         };
         #[cfg(not(target_os = "macos"))]
         let thread = {
-            let _ = (cfg, tx_packets);
+            let _ = (cfg, tx_packets, event_tx);
             None
         };
 
@@ -455,7 +469,7 @@ mod macos_hid {
     use std::sync::Arc;
     use whoosh_protocol::KvmDatagram;
 
-    use super::{EdgeDwellTracker, KvmControllerConfig};
+    use super::{EdgeDwellTracker, KvmControllerConfig, KvmControllerEvent};
 
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -492,6 +506,7 @@ mod macos_hid {
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGEventGetFlags(event: *const c_void) -> u64;
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventSetType(event: *mut c_void, ev_type: u32);
         fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
         fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
         fn CGEventCreateMouseEvent(
@@ -547,6 +562,7 @@ mod macos_hid {
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -577,6 +593,7 @@ mod macos_hid {
     const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1: u32 = 96;
     const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2: u32 = 97;
 
+    const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
     const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
     const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
     const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
@@ -612,6 +629,9 @@ mod macos_hid {
         if (mods & 8) != 0 {
             flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
         }
+        if (mods & 16) != 0 {
+            flags |= K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
+        }
         flags
     }
 
@@ -629,6 +649,9 @@ mod macos_hid {
         if (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0 {
             mods |= 8;
         }
+        if (flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0 {
+            mods |= 16;
+        }
         mods
     }
 
@@ -644,6 +667,14 @@ mod macos_hid {
     impl ZeroSuppSource {
         unsafe fn new() -> Self {
             let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            }
+            Self(src)
+        }
+
+        unsafe fn new_private() -> Self {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
             if !src.is_null() {
                 CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
             }
@@ -734,28 +765,25 @@ mod macos_hid {
                     }
                 }
                 3 => {
+                    let ksrc = ZeroSuppSource::new_private();
                     let flags = modifiers_to_cg_flags(dg.modifiers);
                     let down_ev = CGEventCreateKeyboardEvent(
-                        src.0,
+                        ksrc.0,
                         (dg.keycode & 0xFFFF) as u16,
                         true,
                     );
                     if !down_ev.is_null() {
-                        if flags != 0 {
-                            CGEventSetFlags(down_ev, flags);
-                        }
+                        CGEventSetFlags(down_ev, flags);
                         CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
                         CFRelease(down_ev);
                     }
                     let up_ev = CGEventCreateKeyboardEvent(
-                        src.0,
+                        ksrc.0,
                         (dg.keycode & 0xFFFF) as u16,
                         false,
                     );
                     if !up_ev.is_null() {
-                        if flags != 0 {
-                            CGEventSetFlags(up_ev, flags);
-                        }
+                        CGEventSetFlags(up_ev, flags);
                         CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
                         CFRelease(up_ev);
                     }
@@ -779,33 +807,46 @@ mod macos_hid {
                     dg.modifiers,
                 ),
                 7 => {
+                    let ksrc = ZeroSuppSource::new_private();
                     let flags = modifiers_to_cg_flags(dg.modifiers);
                     let down_ev = CGEventCreateKeyboardEvent(
-                        src.0,
+                        ksrc.0,
                         (dg.keycode & 0xFFFF) as u16,
                         true,
                     );
                     if !down_ev.is_null() {
-                        if flags != 0 {
-                            CGEventSetFlags(down_ev, flags);
-                        }
+                        CGEventSetFlags(down_ev, flags);
                         CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
                         CFRelease(down_ev);
                     }
                 }
                 8 => {
+                    let ksrc = ZeroSuppSource::new_private();
                     let flags = modifiers_to_cg_flags(dg.modifiers);
                     let up_ev = CGEventCreateKeyboardEvent(
-                        src.0,
+                        ksrc.0,
                         (dg.keycode & 0xFFFF) as u16,
                         false,
                     );
                     if !up_ev.is_null() {
-                        if flags != 0 {
-                            CGEventSetFlags(up_ev, flags);
-                        }
+                        CGEventSetFlags(up_ev, flags);
                         CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
                         CFRelease(up_ev);
+                    }
+                }
+                10 => {
+                    let ksrc = ZeroSuppSource::new_private();
+                    let flags = modifiers_to_cg_flags(dg.modifiers);
+                    let mod_ev = CGEventCreateKeyboardEvent(
+                        ksrc.0,
+                        (dg.keycode & 0xFFFF) as u16,
+                        true,
+                    );
+                    if !mod_ev.is_null() {
+                        CGEventSetType(mod_ev, K_CG_EVENT_FLAGS_CHANGED);
+                        CGEventSetFlags(mod_ev, flags);
+                        CGEventPost(K_CG_HID_EVENT_TAP, mod_ev);
+                        CFRelease(mod_ev);
                     }
                 }
                 9 => {
@@ -847,6 +888,7 @@ mod macos_hid {
         dwell: EdgeDwellTracker,
         remote_active: Arc<AtomicBool>,
         tx_packets: Arc<AtomicU64>,
+        event_tx: Option<std::sync::mpsc::Sender<KvmControllerEvent>>,
     }
 
     fn is_cursor_at_target_edge(placement: &str, pt: CGPoint, ox: f64, oy: f64, lw: f64, lh: f64) -> bool {
@@ -866,7 +908,7 @@ mod macos_hid {
             }
         }
 
-        fn enter_remote(&mut self, local_pt: CGPoint, ox: f64, oy: f64, lw: f64, lh: f64) {
+        fn enter_remote(&mut self, local_pt: CGPoint, ox: f64, oy: f64, lw: f64, lh: f64, dragging_left: bool) {
             let y_ratio = ((local_pt.y - oy) / lh).clamp(0.0, 1.0);
             let x_ratio = ((local_pt.x - ox) / lw).clamp(0.0, 1.0);
             let (rx, ry, anchor) = match self.placement.as_str() {
@@ -907,6 +949,28 @@ mod macos_hid {
             self.remote_y = ry.clamp(0.0, (self.remote_h - 1.0).max(0.0));
             self.edge_push_px = 0.0;
             self.dwell.dwell_started_at = None;
+
+            if dragging_left {
+                unsafe {
+                    let src = ZeroSuppSource::new();
+                    let esc_down = CGEventCreateKeyboardEvent(src.0, 53, true);
+                    if !esc_down.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, esc_down);
+                        CFRelease(esc_down);
+                    }
+                    let esc_up = CGEventCreateKeyboardEvent(src.0, 53, false);
+                    if !esc_up.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, esc_up);
+                        CFRelease(esc_up);
+                    }
+                    let up = CGEventCreateMouseEvent(src.0, K_CG_EVENT_LEFT_MOUSE_UP, anchor, K_CG_MOUSE_BUTTON_LEFT);
+                    if !up.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, up);
+                        CFRelease(up);
+                    }
+                }
+            }
+
             let norm_x = ((self.remote_x / self.remote_w.max(1.0)) * 10000.0).round() as i16;
             let norm_y = ((self.remote_y / self.remote_h.max(1.0)) * 10000.0).round() as i16;
             self.send_dg(KvmDatagram {
@@ -923,6 +987,9 @@ mod macos_hid {
                 CGDisplayHideCursor(CGMainDisplayID());
             }
             self.remote_active.store(true, Ordering::SeqCst);
+            if let Some(ref tx) = self.event_tx {
+                let _ = tx.send(KvmControllerEvent::EnteredRemote { dragging_left });
+            }
         }
 
         fn exit_remote_to_local(&mut self, ox: f64, oy: f64, lw: f64, lh: f64) {
@@ -953,6 +1020,9 @@ mod macos_hid {
                 CGWarpMouseCursorPosition(return_pt);
                 CGAssociateMouseAndMouseCursorPosition(true);
                 CGDisplayShowCursor(CGMainDisplayID());
+            }
+            if let Some(ref tx) = self.event_tx {
+                let _ = tx.send(KvmControllerEvent::ExitedRemoteToLocal);
             }
         }
     }
@@ -1003,7 +1073,8 @@ mod macos_hid {
                     state.edge_push_px += push;
                     let dwell_hit = state.dwell.on_edge_hit(true, "remote", state.edge_debounce_ms);
                     if state.edge_debounce_ms == 0 || dwell_hit || state.edge_push_px >= 8.0 {
-                        state.enter_remote(pt, ox, oy, lw, lh);
+                        let dragging_left = ev_type == K_CG_EVENT_LEFT_MOUSE_DRAGGED;
+                        state.enter_remote(pt, ox, oy, lw, lh, dragging_left);
                         return std::ptr::null_mut();
                     }
                 } else {
@@ -1143,7 +1214,19 @@ mod macos_hid {
                 });
                 std::ptr::null_mut()
             }
-            K_CG_EVENT_FLAGS_CHANGED => std::ptr::null_mut(),
+            K_CG_EVENT_FLAGS_CHANGED => {
+                let kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+                let mods = cg_flags_to_modifiers(unsafe { CGEventGetFlags(event) });
+                state.send_dg(KvmDatagram {
+                    kind: 10,
+                    dx: 0,
+                    dy: 0,
+                    wheel: 0,
+                    keycode: kc,
+                    modifiers: mods,
+                });
+                std::ptr::null_mut()
+            }
             _ => event,
         }
     }
@@ -1155,6 +1238,7 @@ mod macos_hid {
         permission_denied: Arc<AtomicBool>,
         mouse_only: Arc<AtomicBool>,
         tx_packets: Arc<AtomicU64>,
+        event_tx: Option<std::sync::mpsc::Sender<KvmControllerEvent>>,
     ) {
         let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
             return;
@@ -1175,6 +1259,7 @@ mod macos_hid {
             dwell: EdgeDwellTracker::default(),
             remote_active: remote_active.clone(),
             tx_packets,
+            event_tx,
         });
 
         let mouse_mask: u64 = (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
@@ -1244,7 +1329,7 @@ mod macos_hid {
                                 CFRelease(cur_ev);
                                 let (ox, oy, lw, lh) = main_display_bounds();
                                 if is_cursor_at_target_edge(&state.placement, pt, ox, oy, lw, lh) {
-                                    state.enter_remote(pt, ox, oy, lw, lh);
+                                    state.enter_remote(pt, ox, oy, lw, lh, false);
                                 } else {
                                     state.dwell.dwell_started_at = None;
                                     state.edge_push_px = 0.0;
@@ -1766,5 +1851,20 @@ mod tests {
         let (_, _, w, h) = primary_display_logical_bounds();
         assert!(w >= 320.0);
         assert!(h >= 240.0);
+    }
+
+    #[test]
+    fn os_input_sink_accepts_flags_changed_datagram() {
+        let sink = OsInputSink::new(false);
+        sink.apply(KvmDatagram {
+            kind: 10,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 56, // ShiftLeft
+            modifiers: 1,
+        })
+        .unwrap();
+        assert_eq!(sink.total_applied.load(Ordering::Relaxed), 1);
     }
 }

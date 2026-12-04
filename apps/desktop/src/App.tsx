@@ -3293,8 +3293,8 @@ export default function App() {
                         : kvmEngineState === 'permission_denied'
                           ? '系统级边缘接力未生效：请先授予 macOS 辅助功能权限（仍可使用下方手动操控板）'
                           : kvmEngineState === 'running_mouse_only'
-                            ? `鼠标边缘跨屏已就绪（如需键盘同步请在系统设置 → 输入监控勾选 whoosh!）：直接将鼠标移向「${placementTextMap[activePlacement]}」边缘即可滑入 ${kvmSession.peer_name}（已发送 ${kvmTxPackets} 包）`
-                            : `系统级无缝跨屏已就绪：直接将鼠标移向本机屏幕「${placementTextMap[activePlacement]}」边缘即可滑入 ${kvmSession.peer_name}（已发送 ${kvmTxPackets} 包）`}
+                            ? `鼠标边缘跨屏已就绪（如需键盘同步请在系统设置 → 输入监控勾选 whoosh!）：直接将鼠标移向「${placementTextMap[activePlacement]}」边缘即可滑入 ${kvmSession.peer_name}（支持 Finder 拖文件跨屏传输 · 已发送 ${kvmTxPackets} 包）`
+                            : `系统级无缝跨屏已就绪：直接将鼠标或 Finder 文件拖向「${placementTextMap[activePlacement]}」边缘即可滑入/传至 ${kvmSession.peer_name}桌面（已发送 ${kvmTxPackets} 包）`}
                     </span>
                   </div>
 
@@ -3353,7 +3353,12 @@ export default function App() {
                       const keycode = mapWebCodeToMacKeycode(e.code);
                       if (keycode != null) {
                         e.preventDefault();
-                        sendKvmInputEvent({ kind: 7, keycode });
+                        const modifiers =
+                          (e.shiftKey ? 1 : 0) |
+                          (e.ctrlKey ? 2 : 0) |
+                          (e.altKey ? 4 : 0) |
+                          (e.metaKey ? 8 : 0);
+                        sendKvmInputEvent({ kind: 7, keycode, modifiers });
                       }
                     }}
                     onKeyUp={(e) => {
@@ -3361,7 +3366,12 @@ export default function App() {
                       const keycode = mapWebCodeToMacKeycode(e.code);
                       if (keycode != null) {
                         e.preventDefault();
-                        sendKvmInputEvent({ kind: 8, keycode });
+                        const modifiers =
+                          (e.shiftKey ? 1 : 0) |
+                          (e.ctrlKey ? 2 : 0) |
+                          (e.altKey ? 4 : 0) |
+                          (e.metaKey ? 8 : 0);
+                        sendKvmInputEvent({ kind: 8, keycode, modifiers });
                       }
                     }}
                   >
