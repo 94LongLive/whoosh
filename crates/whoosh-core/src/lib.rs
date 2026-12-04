@@ -782,4 +782,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_src);
         let _ = std::fs::remove_dir_all(&tmp_rx);
     }
+
+    #[tokio::test]
+    async fn kvm_drag_drop_commit_passes_coordinates_and_triggers_callback() {
+        use std::sync::{atomic::Ordering, Mutex as StdMutex};
+
+        let tmp_src = std::env::temp_dir().join(format!("whoosh_dropcoord_src_{}", Uuid::new_v4()));
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_dropcoord_rx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_src).unwrap();
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let drag_file = tmp_src.join("coord_file.txt");
+        std::fs::write(&drag_file, b"coord-payload").unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let mut prefs_b = s_b.get_prefs().unwrap();
+        prefs_b.save_dir = tmp_rx.to_string_lossy().to_string();
+        s_b.save_prefs(&prefs_b).unwrap();
+
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        let id_b = s_b.get_identity().unwrap();
+
+        let captured: Arc<StdMutex<Vec<(Vec<std::path::PathBuf>, Option<(i16, i16)>)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        {
+            let cap = captured.clone();
+            let mut g = node_b.kvm_drop_trigger_fn.lock().unwrap();
+            *g = Some(Arc::new(move |paths, norm| {
+                cap.lock().unwrap().push((paths.to_vec(), norm));
+            }));
+        }
+
+        node_a.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Controlled B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+        node_a.kvm_service_enabled.store(true, Ordering::Relaxed);
+        node_b.kvm_service_enabled.store(true, Ordering::Relaxed);
+        node_b.kvm_udp_port.store(49201, Ordering::Relaxed);
+
+        let offer = node_a
+            .send_kvm_arrange_offer(&id_b.peer_id, "right".into(), vec![], true, 80)
+            .await
+            .unwrap();
+        let _ = node_b
+            .respond_kvm_arrange_offer(&offer.session_id, true, None)
+            .await
+            .unwrap();
+
+        // Case 1: file transfer finishes before commit arrives
+        let _ = node_a
+            .send_kvm_drag_files_to_peer(&id_b.peer_id, vec![drag_file.clone()])
+            .await
+            .unwrap();
+        node_a.send_kvm_drag_drop_commit(&id_b.peer_id, 4321, 6789).await;
+        {
+            let calls = captured.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0.len(), 1);
+            assert_eq!(calls[0].1, Some((4321, 6789)));
+        }
+
+        // Case 2: commit arms before file transfer completes
+        node_a.send_kvm_drag_drop_commit(&id_b.peer_id, 1111, 2222).await;
+        let _ = node_a
+            .send_kvm_drag_files_to_peer(&id_b.peer_id, vec![drag_file])
+            .await
+            .unwrap();
+        {
+            let calls = captured.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].0.len(), 1);
+            assert_eq!(calls[1].1, Some((1111, 2222)));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_src);
+        let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
 }

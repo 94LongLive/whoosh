@@ -405,6 +405,9 @@ impl WhooshCoreNode {
         if let Ok(mut guard) = self.kvm_session.lock() {
             *guard = Some(session.clone());
         }
+        self.kvm_last_local_cb_change
+            .store(local_clipboard_change_count(), Ordering::SeqCst);
+        self.kvm_last_remote_cb_change.store(-1, Ordering::SeqCst);
         Ok(session)
     }
 
@@ -487,6 +490,9 @@ impl WhooshCoreNode {
             if let Ok(mut guard) = self.kvm_session.lock() {
                 *guard = Some(session.clone());
             }
+            self.kvm_last_local_cb_change
+                .store(local_clipboard_change_count(), Ordering::SeqCst);
+            self.kvm_last_remote_cb_change.store(-1, Ordering::SeqCst);
             Ok(Some(session))
         } else {
             self.kvm_active_gate.store(false, Ordering::SeqCst);
@@ -630,6 +636,9 @@ impl WhooshCoreNode {
                                 }
                                 sess.started_at_ms = now_millis();
                                 sess.last_error = None;
+                                self.kvm_last_local_cb_change
+                                    .store(local_clipboard_change_count(), Ordering::SeqCst);
+                                self.kvm_last_remote_cb_change.store(-1, Ordering::SeqCst);
                             } else {
                                 sess.status = "rejected".into();
                                 sess.last_error = Some(reason.clone());
@@ -673,6 +682,9 @@ impl WhooshCoreNode {
                 if cleared {
                     self.kvm_active_gate.store(false, Ordering::SeqCst);
                     self.kvm_drag_drop_armed.store(false, Ordering::SeqCst);
+                    if let Ok(mut g) = self.kvm_armed_drop_norm.lock() {
+                        *g = None;
+                    }
                     if let Ok(mut g) = self.kvm_pending_drop_files.lock() {
                         g.clear();
                     }
@@ -684,14 +696,27 @@ impl WhooshCoreNode {
                 let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 if !text.is_empty() {
                     write_local_clipboard_text(text);
+                    self.kvm_last_local_cb_change
+                        .store(local_clipboard_change_count(), Ordering::SeqCst);
                 }
                 serde_json::json!({ "ok": true })
             }
             "kvm_clipboard_pull" => {
                 let text = read_local_clipboard_text();
-                serde_json::json!({ "ok": true, "text": text })
+                let change_count = local_clipboard_change_count();
+                serde_json::json!({ "ok": true, "text": text, "change_count": change_count })
             }
             "kvm_drag_drop_commit" => {
+                let norm = match (
+                    val.get("norm_x").and_then(|v| v.as_i64()),
+                    val.get("norm_y").and_then(|v| v.as_i64()),
+                ) {
+                    (Some(nx), Some(ny)) => Some((
+                        nx.clamp(0, 10000) as i16,
+                        ny.clamp(0, 10000) as i16,
+                    )),
+                    _ => None,
+                };
                 let ready = self
                     .kvm_pending_drop_files
                     .lock()
@@ -700,10 +725,16 @@ impl WhooshCoreNode {
                     .unwrap_or_default();
                 if !ready.is_empty() {
                     self.kvm_drag_drop_armed.store(false, Ordering::SeqCst);
+                    if let Ok(mut g) = self.kvm_armed_drop_norm.lock() {
+                        *g = None;
+                    }
                     if let Some(cb) = self.kvm_drop_trigger_fn.lock().ok().and_then(|g| g.clone()) {
-                        cb(&ready);
+                        cb(&ready, norm);
                     }
                 } else {
+                    if let Ok(mut g) = self.kvm_armed_drop_norm.lock() {
+                        *g = norm;
+                    }
                     self.kvm_drag_drop_armed.store(true, Ordering::SeqCst);
                 }
                 serde_json::json!({ "ok": true, "committed": !ready.is_empty() })
@@ -713,6 +744,13 @@ impl WhooshCoreNode {
     }
 
     pub async fn push_kvm_clipboard_to_peer(self: &Arc<Self>, peer_id: &str) {
+        let cur = local_clipboard_change_count();
+        if cur >= 0 {
+            let prev = self.kvm_last_local_cb_change.swap(cur, Ordering::SeqCst);
+            if cur == prev {
+                return;
+            }
+        }
         let text = read_local_clipboard_text();
         if text.is_empty() || text.len() > 64 * 1024 {
             return;
@@ -752,16 +790,33 @@ impl WhooshCoreNode {
         if let Some(addr) = addr_opt {
             let pkt = serde_json::json!({ "packet_kind": "kvm_clipboard_pull" });
             if let Ok(reply) = send_tcp_json_line(addr, &pkt, Duration::from_millis(800)).await {
+                let change_count = reply
+                    .get("change_count")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
                 if let Some(text) = reply.get("text").and_then(|v| v.as_str()) {
-                    if !text.is_empty() && text.len() <= 64 * 1024 {
+                    let prev_remote = self.kvm_last_remote_cb_change.load(Ordering::SeqCst);
+                    let changed = change_count < 0 || change_count != prev_remote;
+                    if changed && !text.is_empty() && text.len() <= 64 * 1024 {
                         write_local_clipboard_text(text);
+                        if change_count >= 0 {
+                            self.kvm_last_remote_cb_change
+                                .store(change_count, Ordering::SeqCst);
+                        }
+                        self.kvm_last_local_cb_change
+                            .store(local_clipboard_change_count(), Ordering::SeqCst);
                     }
                 }
             }
         }
     }
 
-    pub async fn send_kvm_drag_drop_commit(self: &Arc<Self>, peer_id: &str) {
+    pub async fn send_kvm_drag_drop_commit(
+        self: &Arc<Self>,
+        peer_id: &str,
+        norm_x: i16,
+        norm_y: i16,
+    ) {
         let addr_opt: Option<SocketAddr> = self
             .live_peers
             .get(peer_id)
@@ -774,29 +829,213 @@ impl WhooshCoreNode {
                 })
             });
         if let Some(addr) = addr_opt {
-            let pkt = serde_json::json!({ "packet_kind": "kvm_drag_drop_commit" });
+            let pkt = serde_json::json!({
+                "packet_kind": "kvm_drag_drop_commit",
+                "norm_x": norm_x,
+                "norm_y": norm_y,
+            });
             let _ = send_tcp_json_line(addr, &pkt, Duration::from_millis(1200)).await;
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_clipboard {
+    use std::ffi::{c_char, c_void, CStr, CString};
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    unsafe fn sel(name: &[u8]) -> *mut c_void {
+        sel_registerName(name.as_ptr() as *const c_char)
+    }
+
+    unsafe fn cls(name: &[u8]) -> *mut c_void {
+        objc_getClass(name.as_ptr() as *const c_char)
+    }
+
+    unsafe fn msg0(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    unsafe fn msg1(obj: *mut c_void, s: *mut c_void, a1: *const c_void) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, a1)
+    }
+
+    unsafe fn msg_usize(obj: *mut c_void, s: *mut c_void) -> usize {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    unsafe fn msg_isize(obj: *mut c_void, s: *mut c_void) -> isize {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    unsafe fn msg2_bool(
+        obj: *mut c_void,
+        s: *mut c_void,
+        a1: *const c_void,
+        a2: *const c_void,
+    ) -> i8 {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void, *const c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, a1, a2)
+    }
+
+    unsafe fn nsstring(text: &str) -> *mut c_void {
+        let Ok(cstr) = CString::new(text) else {
+            return std::ptr::null_mut();
+        };
+        let ns_str_cls = cls(b"NSString\0");
+        msg1(
+            ns_str_cls,
+            sel(b"stringWithUTF8String:\0"),
+            cstr.as_ptr() as *const c_void,
+        )
+    }
+
+    unsafe fn nsstring_to_string(ns: *mut c_void) -> Option<String> {
+        if ns.is_null() {
+            return None;
+        }
+        let ptr = msg0(ns, sel(b"UTF8String\0")) as *const c_char;
+        if ptr.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
+    }
+
+    pub fn change_count() -> i64 {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let pb = msg0(pb_cls, sel(b"generalPasteboard\0"));
+            let cnt = if !pb.is_null() {
+                msg_isize(pb, sel(b"changeCount\0")) as i64
+            } else {
+                -1
+            };
+            objc_autoreleasePoolPop(pool);
+            cnt
+        }
+    }
+
+    pub fn read_text() -> String {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let pb = msg0(pb_cls, sel(b"generalPasteboard\0"));
+            let mut out = String::new();
+            if !pb.is_null() {
+                let utf8_type = nsstring("public.utf8-plain-text");
+                if !utf8_type.is_null() {
+                    let s = msg1(pb, sel(b"stringForType:\0"), utf8_type);
+                    if let Some(txt) = nsstring_to_string(s) {
+                        out = txt;
+                    }
+                }
+                if out.is_empty() {
+                    let legacy_type = nsstring("NSStringPboardType");
+                    if !legacy_type.is_null() {
+                        let s = msg1(pb, sel(b"stringForType:\0"), legacy_type);
+                        if let Some(txt) = nsstring_to_string(s) {
+                            out = txt;
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            out
+        }
+    }
+
+    pub fn write_text(text: &str) {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let pb = msg0(pb_cls, sel(b"generalPasteboard\0"));
+            if !pb.is_null() {
+                let ns_txt = nsstring(text);
+                let utf8_type = nsstring("public.utf8-plain-text");
+                if !ns_txt.is_null() && !utf8_type.is_null() {
+                    msg_usize(pb, sel(b"clearContents\0"));
+                    let _ = msg2_bool(pb, sel(b"setString:forType:\0"), ns_txt, utf8_type);
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+}
+
+fn local_clipboard_change_count() -> i64 {
+    #[cfg(target_os = "macos")]
+    {
+        return macos_clipboard::change_count();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        -1
     }
 }
 
 fn read_local_clipboard_text() -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("pbpaste").output() {
+        return macos_clipboard::read_text();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ])
+            .output()
+        {
             if out.status.success() {
                 return String::from_utf8_lossy(&out.stdout).to_string();
             }
         }
     }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        String::new()
+    }
+    #[cfg(target_os = "windows")]
     String::new()
 }
 
 fn write_local_clipboard_text(text: &str) {
     #[cfg(target_os = "macos")]
     {
+        macos_clipboard::write_text(text);
+    }
+    #[cfg(target_os = "windows")]
+    {
         use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("pbcopy")
+        if let Ok(mut child) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+            ])
             .stdin(std::process::Stdio::piped())
             .spawn()
         {
@@ -806,7 +1045,7 @@ fn write_local_clipboard_text(text: &str) {
             let _ = child.wait();
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = text;
     }

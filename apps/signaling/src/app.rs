@@ -118,18 +118,18 @@ impl AppState {
         {
             let drop_sink = kvm_input_sink.clone();
             if let Ok(mut cb_guard) = core.kvm_drop_trigger_fn.lock() {
-                *cb_guard = Some(Arc::new(move |paths: &[std::path::PathBuf]| {
-                    if cfg!(test) || paths.is_empty() {
-                        return;
-                    }
-                    let owned_paths = paths.to_vec();
-                    let sink = drop_sink.clone();
-                    std::thread::spawn(move || {
-                        if whoosh_kvm::pasteboard::write_files_to_general_clipboard(&owned_paths) {
-                            whoosh_kvm::trigger_local_drop_paste_at_cursor(&sink);
+                *cb_guard = Some(Arc::new(
+                    move |paths: &[std::path::PathBuf], drop_norm: Option<(i16, i16)>| {
+                        if cfg!(test) || paths.is_empty() {
+                            return;
                         }
-                    });
-                }));
+                        let owned_paths = paths.to_vec();
+                        let sink = drop_sink.clone();
+                        std::thread::spawn(move || {
+                            whoosh_kvm::trigger_local_drop_paste_at(&owned_paths, drop_norm, &sink);
+                        });
+                    },
+                ));
             }
         }
 
@@ -237,8 +237,15 @@ impl AppState {
                                             core.push_kvm_clipboard_to_peer(&peer_id).await;
                                         }
                                     }
-                                    KvmControllerEvent::DragReleasedOnRemote => {
-                                        core.send_kvm_drag_drop_commit(&peer_id).await;
+                                    KvmControllerEvent::DragReleasedOnRemote { norm_x, norm_y } => {
+                                        core.send_kvm_drag_drop_commit(&peer_id, norm_x, norm_y)
+                                            .await;
+                                    }
+                                    KvmControllerEvent::RemoteCopyShortcutTriggered => {
+                                        if bridge_clipboard {
+                                            tokio::time::sleep(Duration::from_millis(120)).await;
+                                            core.pull_kvm_clipboard_from_peer(&peer_id).await;
+                                        }
                                     }
                                     KvmControllerEvent::ExitedRemoteToLocal => {
                                         if bridge_clipboard {

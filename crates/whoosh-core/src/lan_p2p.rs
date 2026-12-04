@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -202,7 +202,11 @@ pub struct WhooshCoreNode {
     pub kvm_last_probe_at: Mutex<Option<Instant>>,
     pub kvm_pending_drop_files: Mutex<Vec<std::path::PathBuf>>,
     pub kvm_drag_drop_armed: AtomicBool,
-    pub kvm_drop_trigger_fn: Mutex<Option<Arc<dyn Fn(&[std::path::PathBuf]) + Send + Sync>>>,
+    pub kvm_armed_drop_norm: Mutex<Option<(i16, i16)>>,
+    pub kvm_last_local_cb_change: AtomicI64,
+    pub kvm_last_remote_cb_change: AtomicI64,
+    pub kvm_drop_trigger_fn:
+        Mutex<Option<Arc<dyn Fn(&[std::path::PathBuf], Option<(i16, i16)>) + Send + Sync>>>,
     pub mdns_state: Mutex<Option<(mdns_sd::ServiceDaemon, Option<String>)>>,
 }
 
@@ -244,6 +248,9 @@ impl WhooshCoreNode {
             kvm_last_probe_at: Mutex::new(None),
             kvm_pending_drop_files: Mutex::new(Vec::new()),
             kvm_drag_drop_armed: AtomicBool::new(false),
+            kvm_armed_drop_norm: Mutex::new(None),
+            kvm_last_local_cb_change: AtomicI64::new(-1),
+            kvm_last_remote_cb_change: AtomicI64::new(-1),
             kvm_drop_trigger_fn: Mutex::new(None),
             mdns_state: Mutex::new(None),
         });
@@ -1517,8 +1524,9 @@ impl WhooshCoreNode {
         if offer.kvm_drag_drop && all_verified && !saved_paths.is_empty() {
             let armed = self.kvm_drag_drop_armed.swap(false, Ordering::SeqCst);
             if armed {
+                let norm = self.kvm_armed_drop_norm.lock().ok().and_then(|mut g| g.take());
                 if let Some(cb) = self.kvm_drop_trigger_fn.lock().ok().and_then(|g| g.clone()) {
-                    cb(&saved_paths);
+                    cb(&saved_paths, norm);
                 }
             } else if let Ok(mut pending) = self.kvm_pending_drop_files.lock() {
                 *pending = saved_paths.clone();

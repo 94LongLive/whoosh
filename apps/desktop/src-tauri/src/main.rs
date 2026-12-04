@@ -482,36 +482,34 @@ async fn pick_files_handler() -> Json<Value> {
 }
 
 async fn read_clipboard_handler() -> Json<Value> {
-    let mut text = String::new();
+    let text: String;
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("pbpaste").output() {
-            if out.status.success() {
-                text = String::from_utf8_lossy(&out.stdout).to_string();
-            }
-        }
+        text = whoosh_kvm::pasteboard::read_general_clipboard_text();
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = std::process::Command::new("xclip")
+        text = std::process::Command::new("xclip")
             .args(["-o", "-selection", "clipboard"])
             .output()
-        {
-            if out.status.success() {
-                text = String::from_utf8_lossy(&out.stdout).to_string();
-            }
-        }
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+            .unwrap_or_default();
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = std::process::Command::new("powershell")
+        text = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
             .output()
-        {
-            if out.status.success() {
-                text = String::from_utf8_lossy(&out.stdout).to_string();
-            }
-        }
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+            .unwrap_or_default();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        text = String::new();
     }
     Json(json!({ "text": text }))
 }
