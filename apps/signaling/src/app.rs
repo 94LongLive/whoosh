@@ -115,6 +115,24 @@ impl AppState {
             core.kvm_active_gate.clone(),
         ));
 
+        {
+            let drop_sink = kvm_input_sink.clone();
+            if let Ok(mut cb_guard) = core.kvm_drop_trigger_fn.lock() {
+                *cb_guard = Some(Arc::new(move |paths: &[std::path::PathBuf]| {
+                    if cfg!(test) || paths.is_empty() {
+                        return;
+                    }
+                    let owned_paths = paths.to_vec();
+                    let sink = drop_sink.clone();
+                    std::thread::spawn(move || {
+                        if whoosh_kvm::pasteboard::write_files_to_general_clipboard(&owned_paths) {
+                            whoosh_kvm::trigger_local_drop_paste_at_cursor(&sink);
+                        }
+                    });
+                }));
+            }
+        }
+
         Arc::new(Self {
             core,
             rooms: DashMap::new(),
@@ -200,27 +218,27 @@ impl AppState {
                             let peer_name = bridge_peer_name.clone();
                             rt_handle.spawn(async move {
                                 match ev {
-                                    KvmControllerEvent::EnteredRemote { dragging_left } => {
-                                        if dragging_left {
-                                            let files = probe_macos_finder_selected_files().await;
-                                            if !files.is_empty() {
-                                                match core
-                                                    .send_kvm_drag_files_to_peer(&peer_id, files)
-                                                    .await
-                                                {
-                                                    Ok(recs) if !recs.is_empty() => {
-                                                        core.push_system_alert(format!(
-                                                            "已跨屏发送 {} 个拖放文件至 {} 桌面（可直接 Cmd+V 粘贴）",
-                                                            recs.len(),
-                                                            peer_name
-                                                        ));
-                                                    }
-                                                    _ => {}
+                                    KvmControllerEvent::EnteredRemote { dragged_files } => {
+                                        if !dragged_files.is_empty() {
+                                            match core
+                                                .send_kvm_drag_files_to_peer(&peer_id, dragged_files)
+                                                .await
+                                            {
+                                                Ok(recs) if !recs.is_empty() => {
+                                                    core.push_system_alert(format!(
+                                                        "已跨屏拖出 {} 个文件至 {}",
+                                                        recs.len(),
+                                                        peer_name
+                                                    ));
                                                 }
+                                                _ => {}
                                             }
                                         } else if bridge_clipboard {
                                             core.push_kvm_clipboard_to_peer(&peer_id).await;
                                         }
+                                    }
+                                    KvmControllerEvent::DragReleasedOnRemote => {
+                                        core.send_kvm_drag_drop_commit(&peer_id).await;
                                     }
                                     KvmControllerEvent::ExitedRemoteToLocal => {
                                         if bridge_clipboard {
@@ -1706,36 +1724,6 @@ async fn kvm_session_stop_handler(State(state): State<Arc<AppState>>, bytes: Byt
 async fn kvm_open_accessibility_handler() -> Response {
     let opened = open_accessibility_settings();
     Json(ApiResponse::ok(json!({ "opened": opened }))).into_response()
-}
-
-async fn probe_macos_finder_selected_files() -> Vec<std::path::PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = r#"tell application "Finder"
-set sel to selection
-set out to ""
-repeat with f in sel
-set out to out & (POSIX path of (f as alias)) & linefeed
-end repeat
-return out
-end tell"#;
-        let fut = tokio::process::Command::new("osascript")
-            .args(["-e", script])
-            .output();
-        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(1500), fut).await {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                return text
-                    .lines()
-                    .map(|l| l.trim())
-                    .filter(|l| !l.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .filter(|p| p.is_file())
-                    .collect();
-            }
-        }
-    }
-    Vec::new()
 }
 
 #[derive(Deserialize)]

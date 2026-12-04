@@ -200,6 +200,9 @@ pub struct WhooshCoreNode {
     pub kvm_session: Arc<Mutex<Option<KvmActiveSession>>>,
     pub kvm_active_gate: Arc<AtomicBool>,
     pub kvm_last_probe_at: Mutex<Option<Instant>>,
+    pub kvm_pending_drop_files: Mutex<Vec<std::path::PathBuf>>,
+    pub kvm_drag_drop_armed: AtomicBool,
+    pub kvm_drop_trigger_fn: Mutex<Option<Arc<dyn Fn(&[std::path::PathBuf]) + Send + Sync>>>,
     pub mdns_state: Mutex<Option<(mdns_sd::ServiceDaemon, Option<String>)>>,
 }
 
@@ -239,6 +242,9 @@ impl WhooshCoreNode {
             kvm_session: Arc::new(Mutex::new(None)),
             kvm_active_gate: Arc::new(AtomicBool::new(false)),
             kvm_last_probe_at: Mutex::new(None),
+            kvm_pending_drop_files: Mutex::new(Vec::new()),
+            kvm_drag_drop_armed: AtomicBool::new(false),
+            kvm_drop_trigger_fn: Mutex::new(None),
             mdns_state: Mutex::new(None),
         });
 
@@ -973,6 +979,7 @@ impl WhooshCoreNode {
                     | "kvm_session_stop"
                     | "kvm_clipboard_sync"
                     | "kvm_clipboard_pull"
+                    | "kvm_drag_drop_commit"
             ) {
                 let kind_owned = kind.to_string();
                 let reply = self.handle_incoming_kvm_packet(&kind_owned, val, addr.ip().to_string());
@@ -1217,22 +1224,7 @@ impl WhooshCoreNode {
             written: u64,
         }
 
-        let mut used_desktop = false;
-        let desktop_dir_opt = if offer.kvm_drag_drop && !cfg!(test) {
-            std::env::var_os("HOME")
-                .map(|h| std::path::PathBuf::from(h).join("Desktop"))
-                .filter(|d| d.is_dir())
-        } else {
-            None
-        };
-        let inbox_dir_owned = match desktop_dir_opt {
-            Some(d) => {
-                used_desktop = true;
-                d
-            }
-            None => std::path::PathBuf::from(&prefs.save_dir),
-        };
-        let inbox_dir = inbox_dir_owned.as_path();
+        let inbox_dir = std::path::Path::new(&prefs.save_dir);
         let _ = std::fs::create_dir_all(inbox_dir);
 
         let mut items: HashMap<u32, IncomingItemState> = HashMap::new();
@@ -1523,17 +1515,16 @@ impl WhooshCoreNode {
         }
 
         if offer.kvm_drag_drop && all_verified && !saved_paths.is_empty() {
-            #[cfg(target_os = "macos")]
-            if !cfg!(test) && saved_paths.len() == 1 {
-                let path_str = saved_paths[0].to_string_lossy().replace('"', "\\\"");
-                let script = format!("set the clipboard to POSIX file \"{path_str}\"");
-                let _ = std::process::Command::new("osascript")
-                    .args(["-e", &script])
-                    .spawn();
+            let armed = self.kvm_drag_drop_armed.swap(false, Ordering::SeqCst);
+            if armed {
+                if let Some(cb) = self.kvm_drop_trigger_fn.lock().ok().and_then(|g| g.clone()) {
+                    cb(&saved_paths);
+                }
+            } else if let Ok(mut pending) = self.kvm_pending_drop_files.lock() {
+                *pending = saved_paths.clone();
             }
             self.push_system_alert(format!(
-                "跨屏拖入已送达{}：{}（可直接 Cmd+V 粘贴）",
-                if used_desktop { "桌面" } else { "接收目录" },
+                "跨屏拖入已送达：{}（已自动衔接粘贴至光标位置）",
                 files_summary
             ));
         }

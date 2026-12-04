@@ -672,6 +672,10 @@ impl WhooshCoreNode {
                 }
                 if cleared {
                     self.kvm_active_gate.store(false, Ordering::SeqCst);
+                    self.kvm_drag_drop_armed.store(false, Ordering::SeqCst);
+                    if let Ok(mut g) = self.kvm_pending_drop_files.lock() {
+                        g.clear();
+                    }
                     self.push_system_alert(reason.to_string());
                 }
                 serde_json::json!({ "ok": true })
@@ -686,6 +690,23 @@ impl WhooshCoreNode {
             "kvm_clipboard_pull" => {
                 let text = read_local_clipboard_text();
                 serde_json::json!({ "ok": true, "text": text })
+            }
+            "kvm_drag_drop_commit" => {
+                let ready = self
+                    .kvm_pending_drop_files
+                    .lock()
+                    .ok()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                if !ready.is_empty() {
+                    self.kvm_drag_drop_armed.store(false, Ordering::SeqCst);
+                    if let Some(cb) = self.kvm_drop_trigger_fn.lock().ok().and_then(|g| g.clone()) {
+                        cb(&ready);
+                    }
+                } else {
+                    self.kvm_drag_drop_armed.store(true, Ordering::SeqCst);
+                }
+                serde_json::json!({ "ok": true, "committed": !ready.is_empty() })
             }
             _ => serde_json::json!({ "ok": false, "error": "UNKNOWN_KVM_PACKET" }),
         }
@@ -737,6 +758,24 @@ impl WhooshCoreNode {
                     }
                 }
             }
+        }
+    }
+
+    pub async fn send_kvm_drag_drop_commit(self: &Arc<Self>, peer_id: &str) {
+        let addr_opt: Option<SocketAddr> = self
+            .live_peers
+            .get(peer_id)
+            .and_then(|e| format!("{}:{}", e.device.ip_addr, e.device.tcp_port).parse().ok())
+            .or_else(|| {
+                self.kvm_session.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|s| s.peer_id == peer_id)
+                        .and_then(|s| format!("{}:{}", s.peer_ip, s.peer_tcp_port).parse().ok())
+                })
+            });
+        if let Some(addr) = addr_opt {
+            let pkt = serde_json::json!({ "packet_kind": "kvm_drag_drop_commit" });
+            let _ = send_tcp_json_line(addr, &pkt, Duration::from_millis(1200)).await;
         }
     }
 }

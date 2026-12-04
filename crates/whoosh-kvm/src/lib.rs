@@ -252,6 +252,7 @@ pub struct OsInputSink {
     pub active_gate: Arc<AtomicBool>,
     pub left_down: AtomicBool,
     pub right_down: AtomicBool,
+    pub last_cursor: Mutex<Option<(f64, f64)>>,
     pub panic_releases: AtomicU64,
     pub total_applied: AtomicU64,
 }
@@ -269,6 +270,7 @@ impl OsInputSink {
             active_gate: Arc::new(AtomicBool::new(true)),
             left_down: AtomicBool::new(false),
             right_down: AtomicBool::new(false),
+            last_cursor: Mutex::new(None),
             panic_releases: AtomicU64::new(0),
             total_applied: AtomicU64::new(0),
         }
@@ -280,6 +282,7 @@ impl OsInputSink {
             active_gate,
             left_down: AtomicBool::new(false),
             right_down: AtomicBool::new(false),
+            last_cursor: Mutex::new(None),
             panic_releases: AtomicU64::new(0),
             total_applied: AtomicU64::new(0),
         }
@@ -301,6 +304,26 @@ impl OsInputSink {
                     self.right_down.store(false, Ordering::Relaxed);
                 }
             }
+            9 | 11 => {
+                let (ox, oy, w, h) = primary_display_logical_bounds();
+                let nx = (datagram.dx as f64 / 10000.0).clamp(0.0, 1.0);
+                let ny = (datagram.dy as f64 / 10000.0).clamp(0.0, 1.0);
+                let px = (ox + w * nx).clamp(ox, ox + w - 1.0);
+                let py = (oy + h * ny).clamp(oy, oy + h - 1.0);
+                if let Ok(mut g) = self.last_cursor.lock() {
+                    *g = Some((px, py));
+                }
+            }
+            1 => {
+                let (ox, oy, w, h) = primary_display_logical_bounds();
+                if let Ok(mut g) = self.last_cursor.lock() {
+                    if let Some((cx, cy)) = *g {
+                        let px = (cx + datagram.dx as f64).clamp(ox, ox + w - 1.0);
+                        let py = (cy + datagram.dy as f64).clamp(oy, oy + h - 1.0);
+                        *g = Some((px, py));
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -313,6 +336,7 @@ impl OsInputSink {
                 datagram,
                 self.left_down.load(Ordering::Relaxed),
                 self.right_down.load(Ordering::Relaxed),
+                &self.last_cursor,
             );
         }
         #[cfg(target_os = "windows")]
@@ -336,6 +360,9 @@ impl KvmInputSink for OsInputSink {
         if datagram.kind == 0xFF {
             self.left_down.store(false, Ordering::Relaxed);
             self.right_down.store(false, Ordering::Relaxed);
+            if let Ok(mut g) = self.last_cursor.lock() {
+                *g = None;
+            }
             self.panic_releases.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -383,8 +410,28 @@ pub struct KvmControllerConfig {
 
 #[derive(Debug, Clone)]
 pub enum KvmControllerEvent {
-    EnteredRemote { dragging_left: bool },
+    EnteredRemote { dragged_files: Vec<std::path::PathBuf> },
+    DragReleasedOnRemote,
     ExitedRemoteToLocal,
+}
+
+/// Focuses the window/surface under the current cursor and triggers a native paste (`Cmd+V` on macOS,
+/// `Ctrl+V` on Windows) so clipboard-staged drag-and-drop files land directly where the user released.
+pub fn trigger_local_drop_paste_at_cursor(sink: &OsInputSink) {
+    #[cfg(target_os = "macos")]
+    {
+        let pt = sink.last_cursor.lock().ok().and_then(|g| *g);
+        macos_hid::click_and_paste_at(pt);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = sink;
+        windows_hid::click_and_paste();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = sink;
+    }
 }
 
 pub struct KvmControllerEngine {
@@ -462,11 +509,308 @@ impl Drop for KvmControllerEngine {
 }
 
 #[cfg(target_os = "macos")]
+pub mod pasteboard {
+    use std::collections::HashSet;
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::path::PathBuf;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSPasteboardNameDrag: *const c_void;
+    }
+
+    unsafe fn sel(name: &[u8]) -> *mut c_void {
+        sel_registerName(name.as_ptr() as *const c_char)
+    }
+
+    unsafe fn cls(name: &[u8]) -> *mut c_void {
+        objc_getClass(name.as_ptr() as *const c_char)
+    }
+
+    unsafe fn msg0(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    unsafe fn msg1(obj: *mut c_void, s: *mut c_void, a1: *const c_void) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, a1)
+    }
+
+    unsafe fn msg_usize(obj: *mut c_void, s: *mut c_void) -> usize {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    unsafe fn msg_idx(obj: *mut c_void, s: *mut c_void, idx: usize) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, idx)
+    }
+
+    unsafe fn msg_bool(obj: *mut c_void, s: *mut c_void) -> i8 {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    unsafe fn msg1_bool(obj: *mut c_void, s: *mut c_void, a1: *const c_void) -> i8 {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, a1)
+    }
+
+    unsafe fn nsstring(text: &str) -> *mut c_void {
+        let Ok(cstr) = CString::new(text) else {
+            return std::ptr::null_mut();
+        };
+        let ns_str_cls = cls(b"NSString\0");
+        msg1(
+            ns_str_cls,
+            sel(b"stringWithUTF8String:\0"),
+            cstr.as_ptr() as *const c_void,
+        )
+    }
+
+    unsafe fn nsstring_to_string(ns: *mut c_void) -> Option<String> {
+        if ns.is_null() {
+            return None;
+        }
+        let ptr = msg0(ns, sel(b"UTF8String\0")) as *const c_char;
+        if ptr.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
+    }
+
+    unsafe fn resolve_file_url_ns(url_ns: *mut c_void) -> Option<PathBuf> {
+        if url_ns.is_null() {
+            return None;
+        }
+        let ns_url_cls = cls(b"NSURL\0");
+        let parsed = msg1(ns_url_cls, sel(b"URLWithString:\0"), url_ns);
+        if parsed.is_null() {
+            return None;
+        }
+        if msg_bool(parsed, sel(b"isFileURL\0")) == 0 {
+            return None;
+        }
+        let resolved = msg0(parsed, sel(b"filePathURL\0"));
+        let target = if !resolved.is_null() { resolved } else { parsed };
+        let path_ns = msg0(target, sel(b"path\0"));
+        nsstring_to_string(path_ns).map(PathBuf::from)
+    }
+
+    unsafe fn read_files_from_pb(pb: *mut c_void) -> Vec<PathBuf> {
+        if pb.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        let type_file_url = nsstring("public.file-url");
+        let items = msg0(pb, sel(b"pasteboardItems\0"));
+        if !items.is_null() && !type_file_url.is_null() {
+            let count = msg_usize(items, sel(b"count\0"));
+            for i in 0..count {
+                let item = msg_idx(items, sel(b"objectAtIndex:\0"), i);
+                if item.is_null() {
+                    continue;
+                }
+                let url_str = msg1(item, sel(b"stringForType:\0"), type_file_url);
+                if let Some(p) = resolve_file_url_ns(url_str) {
+                    if p.exists() && seen.insert(p.clone()) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+
+        if out.is_empty() {
+            let type_filenames = nsstring("NSFilenamesPboardType");
+            if !type_filenames.is_null() {
+                let list = msg1(pb, sel(b"propertyListForType:\0"), type_filenames);
+                if !list.is_null() {
+                    let count = msg_usize(list, sel(b"count\0"));
+                    for i in 0..count {
+                        let s = msg_idx(list, sel(b"objectAtIndex:\0"), i);
+                        if let Some(raw) = nsstring_to_string(s) {
+                            let p = PathBuf::from(raw);
+                            if p.exists() && seen.insert(p.clone()) {
+                                out.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    unsafe fn write_files_to_pb(pb: *mut c_void, paths: &[PathBuf]) -> bool {
+        if pb.is_null() || paths.is_empty() {
+            return false;
+        }
+        let arr_cls = cls(b"NSMutableArray\0");
+        let arr = msg0(arr_cls, sel(b"array\0"));
+        if arr.is_null() {
+            return false;
+        }
+        let ns_url_cls = cls(b"NSURL\0");
+        let mut added = 0usize;
+        for p in paths {
+            let Some(p_str) = p.to_str() else {
+                continue;
+            };
+            let ns_path = nsstring(p_str);
+            if ns_path.is_null() {
+                continue;
+            }
+            let file_url = msg1(ns_url_cls, sel(b"fileURLWithPath:\0"), ns_path);
+            if !file_url.is_null() {
+                msg1(arr, sel(b"addObject:\0"), file_url);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return false;
+        }
+        msg_usize(pb, sel(b"clearContents\0"));
+        msg1_bool(pb, sel(b"writeObjects:\0"), arr) != 0
+    }
+
+    /// Reads file paths from macOS active Finder/Desktop drag pasteboard (`NSPasteboardNameDrag`).
+    pub fn read_drag_pasteboard_files() -> Vec<PathBuf> {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let mut pb = if !NSPasteboardNameDrag.is_null() {
+                msg1(pb_cls, sel(b"pasteboardWithName:\0"), NSPasteboardNameDrag)
+            } else {
+                std::ptr::null_mut()
+            };
+            if pb.is_null() {
+                let fallback = nsstring("Apple CFPasteboard drag");
+                if !fallback.is_null() {
+                    pb = msg1(pb_cls, sel(b"pasteboardWithName:\0"), fallback);
+                }
+            }
+            let files = read_files_from_pb(pb);
+            objc_autoreleasePoolPop(pool);
+            files
+        }
+    }
+
+    /// Writes local file paths as `NSURL` objects onto macOS `generalPasteboard` (`Cmd+V` ready).
+    pub fn write_files_to_general_clipboard(paths: &[PathBuf]) -> bool {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let pb = msg0(pb_cls, sel(b"generalPasteboard\0"));
+            let ok = write_files_to_pb(pb, paths);
+            objc_autoreleasePoolPop(pool);
+            ok
+        }
+    }
+
+    pub fn create_unique_pasteboard_name() -> String {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let pb = msg0(pb_cls, sel(b"pasteboardWithUniqueName\0"));
+            let name_ns = if !pb.is_null() {
+                msg0(pb, sel(b"name\0"))
+            } else {
+                std::ptr::null_mut()
+            };
+            let out = nsstring_to_string(name_ns).unwrap_or_default();
+            objc_autoreleasePoolPop(pool);
+            out
+        }
+    }
+
+    pub fn write_files_to_named_pasteboard(name: &str, paths: &[PathBuf]) -> bool {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let ns_name = nsstring(name);
+            let pb = if !ns_name.is_null() {
+                msg1(pb_cls, sel(b"pasteboardWithName:\0"), ns_name)
+            } else {
+                std::ptr::null_mut()
+            };
+            let ok = write_files_to_pb(pb, paths);
+            objc_autoreleasePoolPop(pool);
+            ok
+        }
+    }
+
+    pub fn read_files_from_named_pasteboard(name: &str) -> Vec<PathBuf> {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let ns_name = nsstring(name);
+            let pb = if !ns_name.is_null() {
+                msg1(pb_cls, sel(b"pasteboardWithName:\0"), ns_name)
+            } else {
+                std::ptr::null_mut()
+            };
+            let out = read_files_from_pb(pb);
+            objc_autoreleasePoolPop(pool);
+            out
+        }
+    }
+
+    pub fn release_named_pasteboard(name: &str) {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let ns_name = nsstring(name);
+            if !ns_name.is_null() {
+                let pb = msg1(pb_cls, sel(b"pasteboardWithName:\0"), ns_name);
+                if !pb.is_null() {
+                    let f: extern "C" fn(*mut c_void, *mut c_void) =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    f(pb, sel(b"releaseGlobally\0"));
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod pasteboard {
+    use std::path::PathBuf;
+
+    pub fn read_drag_pasteboard_files() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn write_files_to_general_clipboard(_paths: &[PathBuf]) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod macos_hid {
     use std::ffi::c_void;
     use std::net::{SocketAddr, UdpSocket};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock};
     use whoosh_protocol::KvmDatagram;
 
     use super::{EdgeDwellTracker, KvmControllerConfig, KvmControllerEvent};
@@ -526,6 +870,17 @@ mod macos_hid {
             virtual_key: u16,
             key_down: bool,
         ) -> *mut c_void;
+        fn CGEventKeyboardGetUnicodeString(
+            event: *const c_void,
+            max_string_length: usize,
+            actual_string_length: *mut usize,
+            unicode_string: *mut u16,
+        );
+        fn CGEventKeyboardSetUnicodeString(
+            event: *mut c_void,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
         fn CGEventPost(tap: u32, event: *mut c_void);
         fn CGEventTapCreate(
             tap: u32,
@@ -562,7 +917,6 @@ mod macos_hid {
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
-    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -589,6 +943,7 @@ mod macos_hid {
     const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE: u32 = 10;
     const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS1: u32 = 11;
     const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1: u32 = 96;
     const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2: u32 = 97;
@@ -662,52 +1017,84 @@ mod macos_hid {
         pt
     }
 
-    struct ZeroSuppSource(*mut c_void);
-
-    impl ZeroSuppSource {
-        unsafe fn new() -> Self {
+    fn persistent_hid_source() -> *mut c_void {
+        static HID_SOURCE: OnceLock<usize> = OnceLock::new();
+        let ptr = *HID_SOURCE.get_or_init(|| unsafe {
             let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
             if !src.is_null() {
                 CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
             }
-            Self(src)
-        }
-
-        unsafe fn new_private() -> Self {
-            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
-            if !src.is_null() {
-                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
-            }
-            Self(src)
-        }
+            src as usize
+        });
+        ptr as *mut c_void
     }
 
-    impl Drop for ZeroSuppSource {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CFRelease(self.0) };
-            }
-        }
+    fn is_special_mac_keycode(kc: u16) -> bool {
+        matches!(
+            kc,
+            36 | 48 | 49 | 51 | 53 | 64 | 71 | 76 | 79 | 80 | 90 | 96..=101 | 103 | 105..=107 | 109 | 111 | 113..=126
+        )
     }
 
-    fn post_mouse_button(down_type: u32, up_type: u32, button: u32, modifiers: u16) {
+    fn apply_keyboard_metadata(ev: *mut c_void, dg: &KvmDatagram, kc: u16, flags: u64) {
         unsafe {
-            let src = ZeroSuppSource::new();
-            let cur_ev = CGEventCreate(src.0);
+            if dg.wheel > 0 {
+                CGEventSetIntegerValueField(ev, K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE, dg.wheel as i64);
+            }
+            if (dg.modifiers & 0b1110) == 0 && dg.dx != 0 && !is_special_mac_keycode(kc) {
+                let u = dg.dx as u16;
+                if u >= 0x20 && u != 0x7F {
+                    CGEventKeyboardSetUnicodeString(ev, 1, &u);
+                }
+            }
+            CGEventSetFlags(ev, flags);
+        }
+    }
+
+    fn current_or_authoritative_point(
+        src: *const c_void,
+        last_cursor: &Mutex<Option<(f64, f64)>>,
+    ) -> Option<CGPoint> {
+        if let Ok(g) = last_cursor.lock() {
+            if let Some((x, y)) = *g {
+                return Some(clamp_to_main_display(CGPoint { x, y }));
+            }
+        }
+        unsafe {
+            let cur_ev = CGEventCreate(src);
             if cur_ev.is_null() {
-                return;
+                return None;
             }
             let pt = clamp_to_main_display(CGEventGetLocation(cur_ev));
             CFRelease(cur_ev);
+            if let Ok(mut g) = last_cursor.lock() {
+                *g = Some((pt.x, pt.y));
+            }
+            Some(pt)
+        }
+    }
+
+    fn post_mouse_button(
+        down_type: u32,
+        up_type: u32,
+        button: u32,
+        modifiers: u16,
+        last_cursor: &Mutex<Option<(f64, f64)>>,
+    ) {
+        unsafe {
+            let src = persistent_hid_source();
+            let Some(pt) = current_or_authoritative_point(src, last_cursor) else {
+                return;
+            };
             if modifiers == 0 || modifiers == 1 {
-                let down = CGEventCreateMouseEvent(src.0, down_type, pt, button);
+                let down = CGEventCreateMouseEvent(src, down_type, pt, button);
                 if !down.is_null() {
                     CGEventPost(K_CG_HID_EVENT_TAP, down);
                     CFRelease(down);
                 }
             }
             if modifiers == 0 || modifiers == 2 {
-                let up = CGEventCreateMouseEvent(src.0, up_type, pt, button);
+                let up = CGEventCreateMouseEvent(src, up_type, pt, button);
                 if !up.is_null() {
                     CGEventPost(K_CG_HID_EVENT_TAP, up);
                     CFRelease(up);
@@ -716,20 +1103,74 @@ mod macos_hid {
         }
     }
 
-    pub fn inject(dg: KvmDatagram, left_down: bool, right_down: bool) {
+    pub fn click_and_paste_at(cursor: Option<(f64, f64)>) {
         unsafe {
-            let src = ZeroSuppSource::new();
-            match dg.kind {
-                1 => {
-                    let cur_ev = CGEventCreate(src.0);
+            let src = persistent_hid_source();
+            let pt = match cursor {
+                Some((x, y)) => clamp_to_main_display(CGPoint { x, y }),
+                None => {
+                    let cur_ev = CGEventCreate(src);
                     if cur_ev.is_null() {
                         return;
                     }
-                    let mut pt = CGEventGetLocation(cur_ev);
+                    let p = clamp_to_main_display(CGEventGetLocation(cur_ev));
                     CFRelease(cur_ev);
-                    pt.x += dg.dx as f64;
-                    pt.y += dg.dy as f64;
-                    pt = clamp_to_main_display(pt);
+                    p
+                }
+            };
+            CGWarpMouseCursorPosition(pt);
+            let down = CGEventCreateMouseEvent(
+                src,
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+                pt,
+                K_CG_MOUSE_BUTTON_LEFT,
+            );
+            if !down.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down);
+            }
+            let up = CGEventCreateMouseEvent(
+                src,
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                pt,
+                K_CG_MOUSE_BUTTON_LEFT,
+            );
+            if !up.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        unsafe {
+            let src = persistent_hid_source();
+            let v_down = CGEventCreateKeyboardEvent(src, 9, true);
+            if !v_down.is_null() {
+                CGEventSetFlags(v_down, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, v_down);
+                CFRelease(v_down);
+            }
+            let v_up = CGEventCreateKeyboardEvent(src, 9, false);
+            if !v_up.is_null() {
+                CGEventSetFlags(v_up, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, v_up);
+                CFRelease(v_up);
+            }
+        }
+    }
+
+    pub fn inject(
+        dg: KvmDatagram,
+        left_down: bool,
+        right_down: bool,
+        last_cursor: &Mutex<Option<(f64, f64)>>,
+    ) {
+        unsafe {
+            let src = persistent_hid_source();
+            match dg.kind {
+                1 => {
+                    let Some(pt) = current_or_authoritative_point(src, last_cursor) else {
+                        return;
+                    };
                     let (ev_type, btn) = if left_down {
                         (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
                     } else if right_down {
@@ -737,7 +1178,7 @@ mod macos_hid {
                     } else {
                         (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
                     };
-                    let move_ev = CGEventCreateMouseEvent(src.0, ev_type, pt, btn);
+                    let move_ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
                     if !move_ev.is_null() {
                         CGEventSetIntegerValueField(move_ev, K_CG_MOUSE_EVENT_DELTA_X, dg.dx as i64);
                         CGEventSetIntegerValueField(move_ev, K_CG_MOUSE_EVENT_DELTA_Y, dg.dy as i64);
@@ -747,7 +1188,7 @@ mod macos_hid {
                 }
                 2 => {
                     let scroll_ev = CGEventCreateScrollWheelEvent(
-                        src.0,
+                        src,
                         K_CG_SCROLL_EVENT_UNIT_PIXEL,
                         1,
                         dg.wheel as i32,
@@ -765,26 +1206,18 @@ mod macos_hid {
                     }
                 }
                 3 => {
-                    let ksrc = ZeroSuppSource::new_private();
                     let flags = modifiers_to_cg_flags(dg.modifiers);
-                    let down_ev = CGEventCreateKeyboardEvent(
-                        ksrc.0,
-                        (dg.keycode & 0xFFFF) as u16,
-                        true,
-                    );
+                    let kc = (dg.keycode & 0xFFFF) as u16;
+                    let down_ev = CGEventCreateKeyboardEvent(src, kc, true);
                     if !down_ev.is_null() {
-                        CGEventSetFlags(down_ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
+                        apply_keyboard_metadata(down_ev, &dg, kc, flags);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, down_ev);
                         CFRelease(down_ev);
                     }
-                    let up_ev = CGEventCreateKeyboardEvent(
-                        ksrc.0,
-                        (dg.keycode & 0xFFFF) as u16,
-                        false,
-                    );
+                    let up_ev = CGEventCreateKeyboardEvent(src, kc, false);
                     if !up_ev.is_null() {
-                        CGEventSetFlags(up_ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
+                        apply_keyboard_metadata(up_ev, &dg, kc, flags);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, up_ev);
                         CFRelease(up_ev);
                     }
                 }
@@ -793,63 +1226,61 @@ mod macos_hid {
                     K_CG_EVENT_LEFT_MOUSE_UP,
                     K_CG_MOUSE_BUTTON_LEFT,
                     dg.modifiers,
+                    last_cursor,
                 ),
                 5 => post_mouse_button(
                     K_CG_EVENT_RIGHT_MOUSE_DOWN,
                     K_CG_EVENT_RIGHT_MOUSE_UP,
                     K_CG_MOUSE_BUTTON_RIGHT,
                     dg.modifiers,
+                    last_cursor,
                 ),
                 6 => post_mouse_button(
                     K_CG_EVENT_OTHER_MOUSE_DOWN,
                     K_CG_EVENT_OTHER_MOUSE_UP,
                     K_CG_MOUSE_BUTTON_CENTER,
                     dg.modifiers,
+                    last_cursor,
                 ),
                 7 => {
-                    let ksrc = ZeroSuppSource::new_private();
                     let flags = modifiers_to_cg_flags(dg.modifiers);
-                    let down_ev = CGEventCreateKeyboardEvent(
-                        ksrc.0,
-                        (dg.keycode & 0xFFFF) as u16,
-                        true,
-                    );
+                    let kc = (dg.keycode & 0xFFFF) as u16;
+                    let down_ev = CGEventCreateKeyboardEvent(src, kc, true);
                     if !down_ev.is_null() {
-                        CGEventSetFlags(down_ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
+                        apply_keyboard_metadata(down_ev, &dg, kc, flags);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, down_ev);
                         CFRelease(down_ev);
                     }
                 }
                 8 => {
-                    let ksrc = ZeroSuppSource::new_private();
                     let flags = modifiers_to_cg_flags(dg.modifiers);
-                    let up_ev = CGEventCreateKeyboardEvent(
-                        ksrc.0,
-                        (dg.keycode & 0xFFFF) as u16,
-                        false,
-                    );
+                    let kc = (dg.keycode & 0xFFFF) as u16;
+                    let up_ev = CGEventCreateKeyboardEvent(src, kc, false);
                     if !up_ev.is_null() {
-                        CGEventSetFlags(up_ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
+                        apply_keyboard_metadata(up_ev, &dg, kc, flags);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, up_ev);
                         CFRelease(up_ev);
                     }
                 }
                 10 => {
-                    let ksrc = ZeroSuppSource::new_private();
                     let flags = modifiers_to_cg_flags(dg.modifiers);
-                    let mod_ev = CGEventCreateKeyboardEvent(
-                        ksrc.0,
-                        (dg.keycode & 0xFFFF) as u16,
-                        true,
-                    );
+                    let kc = (dg.keycode & 0xFFFF) as u16;
+                    let mod_ev = CGEventCreateKeyboardEvent(src, kc, true);
                     if !mod_ev.is_null() {
                         CGEventSetType(mod_ev, K_CG_EVENT_FLAGS_CHANGED);
+                        if dg.wheel > 0 {
+                            CGEventSetIntegerValueField(
+                                mod_ev,
+                                K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE,
+                                dg.wheel as i64,
+                            );
+                        }
                         CGEventSetFlags(mod_ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, mod_ev);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, mod_ev);
                         CFRelease(mod_ev);
                     }
                 }
-                9 => {
+                9 | 11 => {
                     let (ox, oy, w, h) = main_display_bounds();
                     let nx = (dg.dx as f64 / 10000.0).clamp(0.0, 1.0);
                     let ny = (dg.dy as f64 / 10000.0).clamp(0.0, 1.0);
@@ -857,14 +1288,33 @@ mod macos_hid {
                         x: ox + w * nx,
                         y: oy + h * ny,
                     });
+                    if let Ok(mut g) = last_cursor.lock() {
+                        *g = Some((pt.x, pt.y));
+                    }
                     CGWarpMouseCursorPosition(pt);
-                    let move_ev = CGEventCreateMouseEvent(
-                        src.0,
-                        K_CG_EVENT_MOUSE_MOVED,
-                        pt,
-                        K_CG_MOUSE_BUTTON_LEFT,
-                    );
+                    let (ev_type, btn) = if left_down {
+                        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+                    } else if right_down {
+                        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+                    } else {
+                        (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+                    };
+                    let move_ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
                     if !move_ev.is_null() {
+                        if dg.kind == 11 {
+                            let raw_dx = ((dg.keycode >> 16) as u16) as i16;
+                            let raw_dy = (dg.keycode & 0xFFFF) as u16 as i16;
+                            CGEventSetIntegerValueField(
+                                move_ev,
+                                K_CG_MOUSE_EVENT_DELTA_X,
+                                raw_dx as i64,
+                            );
+                            CGEventSetIntegerValueField(
+                                move_ev,
+                                K_CG_MOUSE_EVENT_DELTA_Y,
+                                raw_dy as i64,
+                            );
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
                         CFRelease(move_ev);
                     }
@@ -885,6 +1335,7 @@ mod macos_hid {
         remote_x: f64,
         remote_y: f64,
         edge_push_px: f64,
+        dragging_file_handoff: bool,
         dwell: EdgeDwellTracker,
         remote_active: Arc<AtomicBool>,
         tx_packets: Arc<AtomicU64>,
@@ -950,26 +1401,36 @@ mod macos_hid {
             self.edge_push_px = 0.0;
             self.dwell.dwell_started_at = None;
 
-            if dragging_left {
+            let dragged_files = if dragging_left {
+                let files = super::pasteboard::read_drag_pasteboard_files();
                 unsafe {
-                    let src = ZeroSuppSource::new();
-                    let esc_down = CGEventCreateKeyboardEvent(src.0, 53, true);
+                    let src = persistent_hid_source();
+                    let esc_down = CGEventCreateKeyboardEvent(src, 53, true);
                     if !esc_down.is_null() {
                         CGEventPost(K_CG_HID_EVENT_TAP, esc_down);
                         CFRelease(esc_down);
                     }
-                    let esc_up = CGEventCreateKeyboardEvent(src.0, 53, false);
+                    let esc_up = CGEventCreateKeyboardEvent(src, 53, false);
                     if !esc_up.is_null() {
                         CGEventPost(K_CG_HID_EVENT_TAP, esc_up);
                         CFRelease(esc_up);
                     }
-                    let up = CGEventCreateMouseEvent(src.0, K_CG_EVENT_LEFT_MOUSE_UP, anchor, K_CG_MOUSE_BUTTON_LEFT);
+                    let up = CGEventCreateMouseEvent(
+                        src,
+                        K_CG_EVENT_LEFT_MOUSE_UP,
+                        anchor,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                    );
                     if !up.is_null() {
                         CGEventPost(K_CG_HID_EVENT_TAP, up);
                         CFRelease(up);
                     }
                 }
-            }
+                files
+            } else {
+                Vec::new()
+            };
+            self.dragging_file_handoff = !dragged_files.is_empty();
 
             let norm_x = ((self.remote_x / self.remote_w.max(1.0)) * 10000.0).round() as i16;
             let norm_y = ((self.remote_y / self.remote_h.max(1.0)) * 10000.0).round() as i16;
@@ -988,7 +1449,7 @@ mod macos_hid {
             }
             self.remote_active.store(true, Ordering::SeqCst);
             if let Some(ref tx) = self.event_tx {
-                let _ = tx.send(KvmControllerEvent::EnteredRemote { dragging_left });
+                let _ = tx.send(KvmControllerEvent::EnteredRemote { dragged_files });
             }
         }
 
@@ -1014,6 +1475,7 @@ mod macos_hid {
                 },
             };
             self.remote_active.store(false, Ordering::SeqCst);
+            self.dragging_file_handoff = false;
             self.dwell.dwell_started_at = None;
             self.edge_push_px = 0.0;
             unsafe {
@@ -1130,12 +1592,17 @@ mod macos_hid {
                 }
                 state.remote_x = next_x.clamp(0.0, (state.remote_w - 1.0).max(0.0));
                 state.remote_y = next_y.clamp(0.0, (state.remote_h - 1.0).max(0.0));
+                let norm_x = ((state.remote_x / state.remote_w.max(1.0)).clamp(0.0, 1.0) * 10000.0)
+                    .round() as i16;
+                let norm_y = ((state.remote_y / state.remote_h.max(1.0)).clamp(0.0, 1.0) * 10000.0)
+                    .round() as i16;
+                let packed_delta = (((dx as u16) as u32) << 16) | ((dy as u16) as u32);
                 state.send_dg(KvmDatagram {
-                    kind: 1,
-                    dx,
-                    dy,
+                    kind: 11,
+                    dx: norm_x,
+                    dy: norm_y,
                     wheel: 0,
-                    keycode: 0,
+                    keycode: packed_delta,
                     modifiers: 0,
                 });
                 std::ptr::null_mut()
@@ -1145,6 +1612,13 @@ mod macos_hid {
                 std::ptr::null_mut()
             }
             K_CG_EVENT_LEFT_MOUSE_UP => {
+                if state.dragging_file_handoff {
+                    state.dragging_file_handoff = false;
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(KvmControllerEvent::DragReleasedOnRemote);
+                    }
+                    return std::ptr::null_mut();
+                }
                 state.send_dg(KvmDatagram { kind: 4, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 2 });
                 std::ptr::null_mut()
             }
@@ -1190,12 +1664,27 @@ mod macos_hid {
             }
             K_CG_EVENT_KEY_DOWN => {
                 let kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+                let kb_type = unsafe {
+                    CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE)
+                }
+                .clamp(0, i16::MAX as i64) as i16;
                 let mods = cg_flags_to_modifiers(unsafe { CGEventGetFlags(event) });
+                let mut unicode_char: i16 = 0;
+                if (mods & 0b1110) == 0 && !is_special_mac_keycode(kc as u16) {
+                    let mut buf = [0u16; 8];
+                    let mut len: usize = 0;
+                    unsafe {
+                        CGEventKeyboardGetUnicodeString(event, buf.len(), &mut len, buf.as_mut_ptr());
+                    }
+                    if len >= 1 && buf[0] >= 0x20 && buf[0] != 0x7F {
+                        unicode_char = buf[0] as i16;
+                    }
+                }
                 state.send_dg(KvmDatagram {
                     kind: 7,
-                    dx: 0,
+                    dx: unicode_char,
                     dy: 0,
-                    wheel: 0,
+                    wheel: kb_type,
                     keycode: kc,
                     modifiers: mods,
                 });
@@ -1203,12 +1692,27 @@ mod macos_hid {
             }
             K_CG_EVENT_KEY_UP => {
                 let kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+                let kb_type = unsafe {
+                    CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE)
+                }
+                .clamp(0, i16::MAX as i64) as i16;
                 let mods = cg_flags_to_modifiers(unsafe { CGEventGetFlags(event) });
+                let mut unicode_char: i16 = 0;
+                if (mods & 0b1110) == 0 && !is_special_mac_keycode(kc as u16) {
+                    let mut buf = [0u16; 8];
+                    let mut len: usize = 0;
+                    unsafe {
+                        CGEventKeyboardGetUnicodeString(event, buf.len(), &mut len, buf.as_mut_ptr());
+                    }
+                    if len >= 1 && buf[0] >= 0x20 && buf[0] != 0x7F {
+                        unicode_char = buf[0] as i16;
+                    }
+                }
                 state.send_dg(KvmDatagram {
                     kind: 8,
-                    dx: 0,
+                    dx: unicode_char,
                     dy: 0,
-                    wheel: 0,
+                    wheel: kb_type,
                     keycode: kc,
                     modifiers: mods,
                 });
@@ -1216,12 +1720,16 @@ mod macos_hid {
             }
             K_CG_EVENT_FLAGS_CHANGED => {
                 let kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+                let kb_type = unsafe {
+                    CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE)
+                }
+                .clamp(0, i16::MAX as i64) as i16;
                 let mods = cg_flags_to_modifiers(unsafe { CGEventGetFlags(event) });
                 state.send_dg(KvmDatagram {
                     kind: 10,
                     dx: 0,
                     dy: 0,
-                    wheel: 0,
+                    wheel: kb_type,
                     keycode: kc,
                     modifiers: mods,
                 });
@@ -1256,6 +1764,7 @@ mod macos_hid {
             remote_x: 0.0,
             remote_y: 0.0,
             edge_push_px: 0.0,
+            dragging_file_handoff: false,
             dwell: EdgeDwellTracker::default(),
             remote_active: remote_active.clone(),
             tx_packets,
@@ -1353,6 +1862,91 @@ mod macos_hid {
     }
 }
 
+/// Translates a macOS virtual keycode (`CGKeyCode`) to the corresponding Windows `VK_*` code.
+pub fn mac_keycode_to_win_vk(mac_kc: u16) -> u16 {
+    match mac_kc {
+        0 => 0x41,  // A
+        11 => 0x42, // B
+        8 => 0x43,  // C
+        2 => 0x44,  // D
+        14 => 0x45, // E
+        3 => 0x46,  // F
+        5 => 0x47,  // G
+        4 => 0x48,  // H
+        34 => 0x49, // I
+        38 => 0x4A, // J
+        40 => 0x4B, // K
+        37 => 0x4C, // L
+        46 => 0x4D, // M
+        45 => 0x4E, // N
+        31 => 0x4F, // O
+        35 => 0x50, // P
+        12 => 0x51, // Q
+        15 => 0x52, // R
+        1 => 0x53,  // S
+        17 => 0x54, // T
+        32 => 0x55, // U
+        9 => 0x56,  // V
+        13 => 0x57, // W
+        7 => 0x58,  // X
+        16 => 0x59, // Y
+        6 => 0x5A,  // Z
+        29 => 0x30, // 0
+        18 => 0x31, // 1
+        19 => 0x32, // 2
+        20 => 0x33, // 3
+        21 => 0x34, // 4
+        23 => 0x35, // 5
+        22 => 0x36, // 6
+        26 => 0x37, // 7
+        28 => 0x38, // 8
+        25 => 0x39, // 9
+        24 => 0xBB, // =
+        27 => 0xBD, // -
+        30 => 0xDD, // ]
+        33 => 0xDB, // [
+        39 => 0xDE, // '
+        41 => 0xBA, // ;
+        42 => 0xDC, // \
+        43 => 0xBC, // ,
+        44 => 0xBF, // /
+        47 => 0xBE, // .
+        50 => 0xC0, // `
+        36 | 76 => 0x0D, // Return / Enter
+        48 => 0x09,      // Tab
+        49 => 0x20,      // Space
+        51 => 0x08,      // Backspace
+        53 => 0x1B,      // Escape
+        123 => 0x25,     // Left
+        124 => 0x27,     // Right
+        125 => 0x28,     // Down
+        126 => 0x26,     // Up
+        115 => 0x24,     // Home
+        119 => 0x23,     // End
+        116 => 0x21,     // PageUp
+        121 => 0x22,     // PageDown
+        117 => 0x2E,     // Forward Delete
+        56 | 60 => 0x10, // Shift
+        59 | 62 => 0x11, // Control
+        58 | 61 => 0x12, // Alt/Option
+        55 | 54 => 0x5B, // LWin/Command
+        57 => 0x14,      // CapsLock
+        122 => 0x70,     // F1
+        120 => 0x71,     // F2
+        99 => 0x72,      // F3
+        118 => 0x73,     // F4
+        96 => 0x74,      // F5
+        97 => 0x75,      // F6
+        98 => 0x76,      // F7
+        100 => 0x77,     // F8
+        101 => 0x78,     // F9
+        109 => 0x79,     // F10
+        103 => 0x7A,     // F11
+        111 => 0x7B,     // F12
+        other => other,
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_hid {
     use whoosh_protocol::KvmDatagram;
@@ -1407,7 +2001,77 @@ mod windows_hid {
     const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
     const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const KEYEVENTF_UNICODE: u32 = 0x0004;
+
+    pub fn click_and_paste() {
+        send_mouse_btn(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        unsafe {
+            let inputs = [
+                Input {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: KeybdInput {
+                            w_vk: 0x11, // VK_CONTROL
+                            w_scan: 0,
+                            dw_flags: 0,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                },
+                Input {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: KeybdInput {
+                            w_vk: 0x56, // 'V'
+                            w_scan: 0,
+                            dw_flags: 0,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                },
+                Input {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: KeybdInput {
+                            w_vk: 0x56,
+                            w_scan: 0,
+                            dw_flags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                },
+                Input {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: KeybdInput {
+                            w_vk: 0x11,
+                            w_scan: 0,
+                            dw_flags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                },
+            ];
+            SendInput(4, inputs.as_ptr(), std::mem::size_of::<Input>() as i32);
+        }
+    }
+
+    fn key_event_fields(dg: &KvmDatagram) -> (u16, u16, u32) {
+        if (dg.modifiers & 0b1110) == 0 && dg.dx != 0 {
+            let u = dg.dx as u16;
+            if u >= 0x20 && u != 0x7F {
+                return (0, u, KEYEVENTF_UNICODE);
+            }
+        }
+        (super::mac_keycode_to_win_vk((dg.keycode & 0xFFFF) as u16), 0, 0)
+    }
 
     fn send_mouse_btn(down_flag: u32, up_flag: u32, modifiers: u16) {
         unsafe {
@@ -1473,15 +2137,15 @@ mod windows_hid {
                     SendInput(1, &input, std::mem::size_of::<Input>() as i32);
                 }
                 3 => {
-                    let vk = (dg.keycode & 0xFFFF) as u16;
+                    let (vk, scan, base_flags) = key_event_fields(&dg);
                     let inputs = [
                         Input {
                             r#type: INPUT_KEYBOARD,
                             u: InputUnion {
                                 ki: KeybdInput {
                                     w_vk: vk,
-                                    w_scan: 0,
-                                    dw_flags: 0,
+                                    w_scan: scan,
+                                    dw_flags: base_flags,
                                     time: 0,
                                     dw_extra_info: 0,
                                 },
@@ -1492,8 +2156,8 @@ mod windows_hid {
                             u: InputUnion {
                                 ki: KeybdInput {
                                     w_vk: vk,
-                                    w_scan: 0,
-                                    dw_flags: KEYEVENTF_KEYUP,
+                                    w_scan: scan,
+                                    dw_flags: base_flags | KEYEVENTF_KEYUP,
                                     time: 0,
                                     dw_extra_info: 0,
                                 },
@@ -1506,14 +2170,14 @@ mod windows_hid {
                 5 => send_mouse_btn(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, dg.modifiers),
                 6 => send_mouse_btn(MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, dg.modifiers),
                 7 => {
-                    let vk = (dg.keycode & 0xFFFF) as u16;
+                    let (vk, scan, base_flags) = key_event_fields(&dg);
                     let input = Input {
                         r#type: INPUT_KEYBOARD,
                         u: InputUnion {
                             ki: KeybdInput {
                                 w_vk: vk,
-                                w_scan: 0,
-                                dw_flags: 0,
+                                w_scan: scan,
+                                dw_flags: base_flags,
                                 time: 0,
                                 dw_extra_info: 0,
                             },
@@ -1522,14 +2186,55 @@ mod windows_hid {
                     SendInput(1, &input, std::mem::size_of::<Input>() as i32);
                 }
                 8 => {
-                    let vk = (dg.keycode & 0xFFFF) as u16;
+                    let (vk, scan, base_flags) = key_event_fields(&dg);
+                    let input = Input {
+                        r#type: INPUT_KEYBOARD,
+                        u: InputUnion {
+                            ki: KeybdInput {
+                                w_vk: vk,
+                                w_scan: scan,
+                                dw_flags: base_flags | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    };
+                    SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+                }
+                9 | 11 => {
+                    let nx = ((dg.dx as f64 / 10000.0).clamp(0.0, 1.0) * 65535.0).round() as i32;
+                    let ny = ((dg.dy as f64 / 10000.0).clamp(0.0, 1.0) * 65535.0).round() as i32;
+                    let input = Input {
+                        r#type: INPUT_MOUSE,
+                        u: InputUnion {
+                            mi: MouseInput {
+                                dx: nx,
+                                dy: ny,
+                                mouse_data: 0,
+                                dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    };
+                    SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+                }
+                10 => {
+                    let vk = super::mac_keycode_to_win_vk((dg.keycode & 0xFFFF) as u16);
+                    let active = match vk {
+                        0x10 => (dg.modifiers & 1) != 0,
+                        0x11 => (dg.modifiers & 2) != 0,
+                        0x12 => (dg.modifiers & 4) != 0,
+                        0x5B => (dg.modifiers & 8) != 0,
+                        _ => false,
+                    };
                     let input = Input {
                         r#type: INPUT_KEYBOARD,
                         u: InputUnion {
                             ki: KeybdInput {
                                 w_vk: vk,
                                 w_scan: 0,
-                                dw_flags: KEYEVENTF_KEYUP,
+                                dw_flags: if active { 0 } else { KEYEVENTF_KEYUP },
                                 time: 0,
                                 dw_extra_info: 0,
                             },
@@ -1866,5 +2571,70 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sink.total_applied.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn os_input_sink_tracks_authoritative_cursor_on_abs_move() {
+        let sink = OsInputSink::new(false);
+        let (ox, oy, w, h) = primary_display_logical_bounds();
+
+        sink.apply(KvmDatagram {
+            kind: 11,
+            dx: 2500,
+            dy: 5000,
+            wheel: 0,
+            keycode: 0x0005_FFFE,
+            modifiers: 0,
+        })
+        .unwrap();
+
+        let pos = sink.last_cursor.lock().unwrap().expect("cursor tracked");
+        assert!((pos.0 - (ox + w * 0.25)).abs() <= 1.5);
+        assert!((pos.1 - (oy + h * 0.50)).abs() <= 1.5);
+
+        sink.apply(KvmDatagram {
+            kind: 0xFF,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert!(sink.last_cursor.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn mac_to_win_keycode_mapping_covers_core_keys() {
+        assert_eq!(mac_keycode_to_win_vk(0), 0x41); // A
+        assert_eq!(mac_keycode_to_win_vk(9), 0x56); // V
+        assert_eq!(mac_keycode_to_win_vk(36), 0x0D); // Return
+        assert_eq!(mac_keycode_to_win_vk(53), 0x1B); // Escape
+        assert_eq!(mac_keycode_to_win_vk(123), 0x25); // Left arrow
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasteboard_roundtrip_resolves_file_urls_with_unicode_and_spaces() {
+        let dir = std::env::temp_dir().join("whoosh_pb_test_中文 空格");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("测试 文件 (1).txt");
+        let f2 = dir.join("plain.bin");
+        std::fs::write(&f1, b"hello").unwrap();
+        std::fs::write(&f2, b"world").unwrap();
+
+        let pb_name = pasteboard::create_unique_pasteboard_name();
+        assert!(!pb_name.is_empty());
+        assert!(pasteboard::write_files_to_named_pasteboard(
+            &pb_name,
+            &[f1.clone(), f2.clone()]
+        ));
+        let resolved = pasteboard::read_files_from_named_pasteboard(&pb_name);
+        pasteboard::release_named_pasteboard(&pb_name);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved[0].ends_with("测试 文件 (1).txt"));
+        assert!(resolved[1].ends_with("plain.bin"));
     }
 }
