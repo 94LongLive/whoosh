@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -21,6 +21,7 @@ use whoosh_protocol::{
     CHUNK_SIZE_BYTES, CIPHER_CHACHA20_POLY1305, CIPHER_NONE, LAN_DISCOVERY_PORT,
 };
 
+use crate::kvm::{KvmActiveSession, KvmPeerProbe, KvmSessionOffer};
 use crate::store::{
     now_millis, resolve_non_colliding_path, sanitize_filename, PeerDevice, ResumeCheckpoint,
     TransferRecord, WhooshStore,
@@ -191,6 +192,15 @@ pub struct WhooshCoreNode {
     pub peer_errors: Arc<DashMap<String, String>>,
     pub system_alerts: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
     pub next_alert_seq: AtomicU64,
+    pub kvm_service_enabled: AtomicBool,
+    pub kvm_udp_port: AtomicU16,
+    pub kvm_local_screen: Mutex<(i32, i32)>,
+    pub kvm_peer_probes: Arc<DashMap<String, KvmPeerProbe>>,
+    pub kvm_pending_incoming: Arc<Mutex<Option<KvmSessionOffer>>>,
+    pub kvm_session: Arc<Mutex<Option<KvmActiveSession>>>,
+    pub kvm_active_gate: Arc<AtomicBool>,
+    pub kvm_last_probe_at: Mutex<Option<Instant>>,
+    pub mdns_state: Mutex<Option<(mdns_sd::ServiceDaemon, Option<String>)>>,
 }
 
 impl WhooshCoreNode {
@@ -221,6 +231,15 @@ impl WhooshCoreNode {
             peer_errors: Arc::new(DashMap::new()),
             system_alerts: Arc::new(std::sync::Mutex::new(Vec::new())),
             next_alert_seq: AtomicU64::new(1),
+            kvm_service_enabled: AtomicBool::new(false),
+            kvm_udp_port: AtomicU16::new(0),
+            kvm_local_screen: Mutex::new((2560, 1440)),
+            kvm_peer_probes: Arc::new(DashMap::new()),
+            kvm_pending_incoming: Arc::new(Mutex::new(None)),
+            kvm_session: Arc::new(Mutex::new(None)),
+            kvm_active_gate: Arc::new(AtomicBool::new(false)),
+            kvm_last_probe_at: Mutex::new(None),
+            mdns_state: Mutex::new(None),
         });
 
         let accept_node = node.clone();
@@ -252,6 +271,77 @@ impl WhooshCoreNode {
         Ok(node)
     }
 
+    pub fn is_lan_discoverable(&self) -> bool {
+        self.store
+            .get_prefs()
+            .map(|p| p.lan_discoverable)
+            .unwrap_or(true)
+    }
+
+    fn build_own_mdns_service_info(&self) -> Option<(mdns_sd::ServiceInfo, String, String)> {
+        let id = self.store.get_identity().ok()?;
+        let prefs = self.store.get_prefs().ok();
+        let display_name = prefs
+            .as_ref()
+            .map(|p| p.device_name.as_str())
+            .unwrap_or("Whoosh Node");
+        let dnd = prefs.as_ref().map(|p| p.dnd_enabled).unwrap_or(false);
+        let host_name = format!("{}.local.", id.peer_id);
+        let props = build_mdns_properties(
+            &id.peer_id,
+            display_name,
+            "desktop",
+            &id.fingerprint,
+            self.http_port,
+            dnd,
+        );
+        let info = mdns_sd::ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            &id.peer_id,
+            &host_name,
+            "",
+            self.tcp_port,
+            props,
+        )
+        .ok()?
+        .enable_addr_auto();
+        let fullname = info.get_fullname().to_string();
+        Some((info, fullname, id.peer_id))
+    }
+
+    pub fn apply_lan_discoverable(&self, enabled: bool) {
+        if enabled {
+            if let Ok(mut guard) = self.mdns_state.lock() {
+                if let Some((ref daemon, ref mut reg)) = *guard {
+                    if reg.is_none() {
+                        if let Some((info, fullname, _)) = self.build_own_mdns_service_info() {
+                            if daemon.register(info).is_ok() {
+                                *reg = Some(fullname);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Ok(mut guard) = self.mdns_state.lock() {
+                if let Some((ref daemon, ref mut reg)) = *guard {
+                    if let Some(fullname) = reg.take() {
+                        let _ = daemon.unregister(&fullname);
+                    }
+                }
+            }
+            let remove_ids: Vec<String> = self
+                .live_peers
+                .iter()
+                .filter(|e| !e.value().pinned && !self.usb_tx_channels.contains_key(e.key()))
+                .map(|e| e.key().clone())
+                .collect();
+            for id in remove_ids {
+                self.live_peers.remove(&id);
+            }
+        }
+    }
+
     fn spawn_mdns_discovery(self: &Arc<Self>) {
         let daemon = match mdns_sd::ServiceDaemon::new() {
             Ok(d) => d,
@@ -261,42 +351,22 @@ impl WhooshCoreNode {
             }
         };
 
-        let own_peer_id = match self.store.get_identity() {
-            Ok(id) => {
-                let prefs = self.store.get_prefs().ok();
-                let display_name = prefs
-                    .as_ref()
-                    .map(|p| p.device_name.as_str())
-                    .unwrap_or("Whoosh Node");
-                let dnd = prefs.as_ref().map(|p| p.dnd_enabled).unwrap_or(false);
-                let host_name = format!("{}.local.", id.peer_id);
-                let props = build_mdns_properties(
-                    &id.peer_id,
-                    display_name,
-                    "desktop",
-                    &id.fingerprint,
-                    self.http_port,
-                    dnd,
-                );
-                if let Ok(info) = mdns_sd::ServiceInfo::new(
-                    MDNS_SERVICE_TYPE,
-                    &id.peer_id,
-                    &host_name,
-                    "",
-                    self.tcp_port,
-                    props,
-                ) {
-                    let info = info.enable_addr_auto();
-                    if let Err(e) = daemon.register(info) {
-                        warn!(error = %e, "failed registering mDNS service");
-                    } else {
-                        info!(service_type = MDNS_SERVICE_TYPE, tcp_port = self.tcp_port, "mDNS service registered");
-                    }
+        let mut own_peer_id = String::new();
+        let mut registered_fullname = None;
+        if let Some((info, fullname, pid)) = self.build_own_mdns_service_info() {
+            own_peer_id = pid;
+            if self.is_lan_discoverable() {
+                if let Err(e) = daemon.register(info) {
+                    warn!(error = %e, "failed registering mDNS service");
+                } else {
+                    info!(service_type = MDNS_SERVICE_TYPE, tcp_port = self.tcp_port, "mDNS service registered");
+                    registered_fullname = Some(fullname);
                 }
-                id.peer_id
             }
-            Err(_) => String::new(),
-        };
+        }
+        if let Ok(mut guard) = self.mdns_state.lock() {
+            *guard = Some((daemon.clone(), registered_fullname));
+        }
 
         let rx = match daemon.browse(MDNS_SERVICE_TYPE) {
             Ok(r) => r,
@@ -311,6 +381,9 @@ impl WhooshCoreNode {
             let _keep_daemon_alive = daemon;
             while let Ok(event) = rx.recv() {
                 if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                    if !this.is_lan_discoverable() {
+                        continue;
+                    }
                     let props: HashMap<String, String> = info
                         .get_properties()
                         .iter()
@@ -355,6 +428,9 @@ impl WhooshCoreNode {
             loop {
                 match rx_sock.recv_from(&mut buf).await {
                     Ok((len, src_addr)) => {
+                        if !rx_node.is_lan_discoverable() {
+                            continue;
+                        }
                         if let Ok(pkt) = serde_json::from_slice::<LanBeaconPacket>(&buf[..len]) {
                             if pkt.proto == "whoosh-lan-v1" && pkt.peer_id != own_id {
                                 rx_node.record_beacon(pkt, src_addr.ip().to_string());
@@ -378,27 +454,28 @@ impl WhooshCoreNode {
             ];
             loop {
                 ticker.tick().await;
-                let Ok(id) = tx_node.store.get_identity() else {
-                    continue;
-                };
-                let prefs = tx_node.store.get_prefs().ok();
-                let packet = LanBeaconPacket {
-                    proto: "whoosh-lan-v1".into(),
-                    peer_id: id.peer_id,
-                    display_name: prefs
-                        .as_ref()
-                        .map(|p| p.device_name.clone())
-                        .unwrap_or_else(|| "Whoosh Node".into()),
-                    device_type: "desktop".into(),
-                    fingerprint: id.fingerprint,
-                    tcp_port: tx_node.tcp_port,
-                    http_port: tx_node.http_port,
-                    dnd_enabled: prefs.map(|p| p.dnd_enabled).unwrap_or(false),
-                    sent_at_ms: now_millis(),
-                };
-                if let Ok(encoded) = serde_json::to_vec(&packet) {
-                    for target in targets {
-                        let _ = tx_sock.send_to(&encoded, target).await;
+                if tx_node.is_lan_discoverable() {
+                    if let Ok(id) = tx_node.store.get_identity() {
+                        let prefs = tx_node.store.get_prefs().ok();
+                        let packet = LanBeaconPacket {
+                            proto: "whoosh-lan-v1".into(),
+                            peer_id: id.peer_id,
+                            display_name: prefs
+                                .as_ref()
+                                .map(|p| p.device_name.clone())
+                                .unwrap_or_else(|| "Whoosh Node".into()),
+                            device_type: "desktop".into(),
+                            fingerprint: id.fingerprint,
+                            tcp_port: tx_node.tcp_port,
+                            http_port: tx_node.http_port,
+                            dnd_enabled: prefs.map(|p| p.dnd_enabled).unwrap_or(false),
+                            sent_at_ms: now_millis(),
+                        };
+                        if let Ok(encoded) = serde_json::to_vec(&packet) {
+                            for target in targets {
+                                let _ = tx_sock.send_to(&encoded, target).await;
+                            }
+                        }
                     }
                 }
                 // Evict stale offline peers (>12s silent), keeping manually pinned LAN direct peers and active USB channels
@@ -422,6 +499,9 @@ impl WhooshCoreNode {
     }
 
     pub fn record_beacon(&self, pkt: LanBeaconPacket, ip_addr: String) {
+        if !self.is_lan_discoverable() {
+            return;
+        }
         self.insert_peer_internal(pkt, ip_addr, false, TransportKind::LanQuic, false);
     }
 
@@ -881,6 +961,18 @@ impl WhooshCoreNode {
             if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack") {
                 self.handle_incoming_chat_packet(val, addr.ip().to_string());
                 let _ = write_half.write_all(b"{\"ok\":true}\n").await;
+                let _ = write_half.flush().await;
+                return Ok(());
+            }
+            if matches!(
+                kind,
+                "kvm_probe" | "kvm_arrange_offer" | "kvm_arrange_response" | "kvm_session_stop"
+            ) {
+                let kind_owned = kind.to_string();
+                let reply = self.handle_incoming_kvm_packet(&kind_owned, val, addr.ip().to_string());
+                let mut reply_line = serde_json::to_vec(&reply).unwrap_or_default();
+                reply_line.push(b'\n');
+                let _ = write_half.write_all(&reply_line).await;
                 let _ = write_half.flush().await;
                 return Ok(());
             }

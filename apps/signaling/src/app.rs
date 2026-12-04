@@ -30,9 +30,12 @@ use whoosh_hwlink::{
     open_adb_forward_tunnel, open_adb_reverse_tunnel, probe_physical_links,
     validate_usb_tunnel_activation,
 };
-use whoosh_kvm::{probe_local_kvm_layout, validate_kvm_layout, KvmLayoutConfig, ScreenRect};
+use whoosh_kvm::{
+    check_accessibility_permission, probe_local_kvm_layout, validate_kvm_layout, KvmLayoutConfig,
+    KvmRelayClient, KvmRelayServer, OsInputSink, ScreenRect,
+};
 use whoosh_protocol::{
-    decrypt_signal_payload, encrypt_signal_payload, ApiResponse, LanBeaconPacket,
+    decrypt_signal_payload, encrypt_signal_payload, ApiResponse, KvmDatagram, LanBeaconPacket,
     TransferStatus, TrustLevel, WhooshErrorCode, WsSignalingPacket, LAN_TRANSFER_PORT,
     MAX_SIGNAL_FRAME_BYTES, ROOM_TTL_SECS,
 };
@@ -58,6 +61,10 @@ pub struct AppState {
     pub usb_task_aborts: DashMap<String, Vec<tokio::task::AbortHandle>>,
     pub usb_peer_by_key: DashMap<String, String>,
     pub cached_public_ip: tokio::sync::Mutex<Option<(std::net::Ipv4Addr, String, Instant)>>,
+    pub kvm_input_sink: Arc<OsInputSink>,
+    pub kvm_relay_server: tokio::sync::Mutex<Option<KvmRelayServer>>,
+    pub kvm_relay_client: tokio::sync::Mutex<Option<(String, SocketAddr, KvmRelayClient)>>,
+    pub kvm_tx_packets: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -76,11 +83,25 @@ impl AppState {
         hw_usb_active.insert("usb".to_string(), false);
         hw_usb_active.insert("ble".to_string(), true);
 
-        // Initialize real local KVM layout once if absent
-        if core.store.get_kv_json::<KvmLayoutConfig>("kvm_layout").ok().flatten().is_none() {
-            let layout = probe_local_kvm_layout();
-            let _ = core.store.put_kv_json("kvm_layout", &layout);
+        // Initialize real local KVM layout once if absent, and sync primary screen size
+        let mut layout = core
+            .store
+            .get_kv_json::<KvmLayoutConfig>("kvm_layout")
+            .ok()
+            .flatten()
+            .unwrap_or_else(probe_local_kvm_layout);
+        if let Some(primary) = layout.screens.first() {
+            if let Ok(mut guard) = core.kvm_local_screen.lock() {
+                *guard = (primary.width, primary.height);
+            }
         }
+        layout.master_enabled = false;
+        let _ = core.store.put_kv_json("kvm_layout", &layout);
+
+        let kvm_input_sink = Arc::new(OsInputSink::new_gated(
+            !cfg!(test),
+            core.kvm_active_gate.clone(),
+        ));
 
         Arc::new(Self {
             core,
@@ -93,6 +114,153 @@ impl AppState {
             usb_task_aborts: DashMap::new(),
             usb_peer_by_key: DashMap::new(),
             cached_public_ip: tokio::sync::Mutex::new(None),
+            kvm_input_sink,
+            kvm_relay_server: tokio::sync::Mutex::new(None),
+            kvm_relay_client: tokio::sync::Mutex::new(None),
+            kvm_tx_packets: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    pub async fn set_kvm_service_enabled(&self, enabled: bool) -> Result<u16, String> {
+        if enabled {
+            let mut srv_guard = self.kvm_relay_server.lock().await;
+            let port = if let Some(ref srv) = *srv_guard {
+                srv.local_addr().port()
+            } else {
+                let srv = KvmRelayServer::bind("0.0.0.0:0", self.kvm_input_sink.clone())
+                    .await
+                    .map_err(|e| format!("绑定跨屏 UDP 中继端口失败: {e}"))?;
+                let p = srv.local_addr().port();
+                *srv_guard = Some(srv);
+                p
+            };
+            self.core.kvm_udp_port.store(port, Ordering::Relaxed);
+            self.core.kvm_service_enabled.store(true, Ordering::Relaxed);
+            let mut layout = self
+                .core
+                .store
+                .get_kv_json::<KvmLayoutConfig>("kvm_layout")
+                .ok()
+                .flatten()
+                .unwrap_or_else(probe_local_kvm_layout);
+            layout.master_enabled = true;
+            let _ = self.core.store.put_kv_json("kvm_layout", &layout);
+            Ok(port)
+        } else {
+            let _ = self
+                .core
+                .stop_kvm_session(Some("本地已关闭跨屏服务".into()))
+                .await;
+            {
+                let mut cli_guard = self.kvm_relay_client.lock().await;
+                *cli_guard = None;
+            }
+            {
+                let mut srv_guard = self.kvm_relay_server.lock().await;
+                if let Some(srv) = srv_guard.take() {
+                    srv.shutdown();
+                }
+            }
+            self.core.kvm_udp_port.store(0, Ordering::Relaxed);
+            self.core.kvm_service_enabled.store(false, Ordering::Relaxed);
+            let mut layout = self
+                .core
+                .store
+                .get_kv_json::<KvmLayoutConfig>("kvm_layout")
+                .ok()
+                .flatten()
+                .unwrap_or_else(probe_local_kvm_layout);
+            layout.master_enabled = false;
+            let _ = self.core.store.put_kv_json("kvm_layout", &layout);
+            Ok(0)
+        }
+    }
+
+    pub async fn send_kvm_datagram_for_active_session(
+        &self,
+        dg: KvmDatagram,
+    ) -> Result<(), String> {
+        let (session_id, role, status, peer_ip, peer_udp_port) = {
+            let guard = self
+                .core
+                .kvm_session
+                .lock()
+                .map_err(|_| "会话状态锁异常".to_string())?;
+            let sess = guard
+                .as_ref()
+                .ok_or_else(|| "当前无活动跨屏会话".to_string())?;
+            (
+                sess.session_id.clone(),
+                sess.role.clone(),
+                sess.status.clone(),
+                sess.peer_ip.clone(),
+                sess.peer_udp_port,
+            )
+        };
+        if role != "controller" || status != "active" || peer_udp_port == 0 {
+            return Err("跨屏会话尚未就绪".to_string());
+        }
+        let target_addr: SocketAddr = format!("{peer_ip}:{peer_udp_port}")
+            .parse()
+            .map_err(|_| "被控端 UDP 地址无效".to_string())?;
+
+        let mut cli_guard = self.kvm_relay_client.lock().await;
+        let need_reconnect = match cli_guard.as_ref() {
+            Some((cached_sid, cached_addr, _)) => {
+                cached_sid != &session_id || *cached_addr != target_addr
+            }
+            None => true,
+        };
+        if need_reconnect {
+            let client = KvmRelayClient::connect(target_addr)
+                .await
+                .map_err(|e| format!("创建跨屏 UDP 发送通道失败: {e}"))?;
+            *cli_guard = Some((session_id, target_addr, client));
+        }
+        if let Some((_, _, ref client)) = *cli_guard {
+            client
+                .send_datagram(dg)
+                .await
+                .map_err(|e| format!("发送跨屏键鼠数据包失败: {e}"))?;
+            self.kvm_tx_packets.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub fn build_kvm_state_json(&self) -> Value {
+        let mut layout = self
+            .core
+            .store
+            .get_kv_json::<KvmLayoutConfig>("kvm_layout")
+            .ok()
+            .flatten()
+            .unwrap_or_else(probe_local_kvm_layout);
+        let service_enabled = self.core.kvm_service_enabled.load(Ordering::Relaxed);
+        layout.master_enabled = service_enabled;
+        let (sw, sh) = self
+            .core
+            .kvm_local_screen
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((2560, 1440));
+        let session = self.core.kvm_session.lock().ok().and_then(|g| g.clone());
+        let pending_incoming = self
+            .core
+            .kvm_pending_incoming
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        json!({
+            "layout": layout,
+            "service_enabled": service_enabled,
+            "udp_port": self.core.kvm_udp_port.load(Ordering::Relaxed),
+            "local_screen": { "width": sw, "height": sh },
+            "accessibility_granted": check_accessibility_permission(),
+            "eligible_peers": self.core.list_cached_kvm_peers(),
+            "session": session,
+            "pending_incoming": pending_incoming,
+            "tx_packets": self.kvm_tx_packets.load(Ordering::Relaxed),
+            "rx_packets": self.kvm_input_sink.total_applied.load(Ordering::Relaxed),
         })
     }
 
@@ -161,6 +329,13 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/ipc/hw.open_usb_tunnel", post(hw_open_usb_handler))
         .route("/ipc/kvm.list", get(kvm_get_handler))
         .route("/ipc/kvm.display_layout", post(kvm_layout_handler))
+        .route("/ipc/kvm.service", post(kvm_service_handler))
+        .route("/ipc/kvm.probe_peers", post(kvm_probe_peers_handler))
+        .route("/ipc/kvm.session.request", post(kvm_session_request_handler))
+        .route("/ipc/kvm.session.respond", post(kvm_session_respond_handler))
+        .route("/ipc/kvm.session.stop", post(kvm_session_stop_handler))
+        .route("/ipc/kvm.send_input", post(kvm_send_input_handler))
+        .route("/kvm/ws", get(kvm_ws_handler))
         .route("/ipc/cmd_scan_or_join_room", post(scan_or_join_handler))
         .route("/ipc/cmd_update_desktop_prefs", post(update_prefs_handler))
         .route("/ipc/trust.revoke_peer", post(revoke_peer_handler))
@@ -488,6 +663,13 @@ async fn list_peers_handler(State(state): State<Arc<AppState>>) -> Response {
         .unwrap_or_else(|| "未设定".into());
     let peak = state.core.measured_peak_speed_label();
 
+    let lan_discoverable = prefs.as_ref().map(|p| p.lan_discoverable).unwrap_or(true);
+    let local_network_badge = if lan_discoverable {
+        format!("本机：{dev_name} · UDP:45888 / TCP:{}", state.core.tcp_port)
+    } else {
+        format!("本机：{dev_name} · 仅邀请可见（已关闭局域网发现）")
+    };
+
     Json(ApiResponse::ok(json!({
         "self_identity": identity,
         "self_tcp_port": state.core.tcp_port,
@@ -497,10 +679,11 @@ async fn list_peers_handler(State(state): State<Arc<AppState>>) -> Response {
         "pending_offers": pending,
         "outgoing_pairs": outgoing_pairs,
         "encrypt_file_transfer": prefs.as_ref().map(|p| p.encrypt_file_transfer).unwrap_or(true),
+        "lan_discoverable": lan_discoverable,
         "system_alerts": state.core.list_system_alerts(),
         "active_skin_label": skin,
         "greeting_title": "Hey, Whoosh",
-        "local_network_badge": format!("本机：{dev_name} · UDP:45888 / TCP:{}", state.core.tcp_port),
+        "local_network_badge": local_network_badge,
         "online_peer_count": online.len().to_string(),
         "peak_speed": peak,
         "clipboard_target_hint": if default_target == "未设定" {
@@ -1111,20 +1294,29 @@ async fn hw_open_usb_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -
 }
 
 async fn kvm_get_handler(State(state): State<Arc<AppState>>) -> Response {
-    let layout = state
-        .core
-        .store
-        .get_kv_json::<KvmLayoutConfig>("kvm_layout")
-        .ok()
-        .flatten()
-        .unwrap_or_else(probe_local_kvm_layout);
-    Json(ApiResponse::ok(json!({ "layout": layout }))).into_response()
+    if state.core.kvm_service_enabled.load(Ordering::Relaxed) {
+        let should_probe = state
+            .core
+            .kvm_last_probe_at
+            .lock()
+            .ok()
+            .map(|g| g.map(|t| t.elapsed() > Duration::from_secs(4)).unwrap_or(true))
+            .unwrap_or(false);
+        if should_probe {
+            let core = state.core.clone();
+            tokio::spawn(async move {
+                let _ = core.probe_kvm_peers().await;
+            });
+        }
+    }
+    Json(ApiResponse::ok(state.build_kvm_state_json())).into_response()
 }
 
 #[derive(Deserialize)]
 struct PartialKvmPatch {
     master_enabled: Option<bool>,
     clipboard_sync: Option<bool>,
+    edge_debounce_ms: Option<u32>,
     screens: Option<Vec<ScreenRect>>,
 }
 
@@ -1140,10 +1332,16 @@ async fn kvm_layout_handler(State(state): State<Arc<AppState>>, bytes: Bytes) ->
     if !bytes.is_empty() {
         if let Ok(patch) = serde_json::from_slice::<PartialKvmPatch>(&bytes) {
             if let Some(m) = patch.master_enabled {
+                if let Err(err) = state.set_kvm_service_enabled(m).await {
+                    return api_error(WhooshErrorCode::Dsk500IoFailure, err);
+                }
                 current.master_enabled = m;
             }
             if let Some(c) = patch.clipboard_sync {
                 current.clipboard_sync = c;
+            }
+            if let Some(d) = patch.edge_debounce_ms {
+                current.edge_debounce_ms = d;
             }
             if let Some(s) = patch.screens {
                 current.screens = s;
@@ -1162,6 +1360,259 @@ async fn kvm_layout_handler(State(state): State<Arc<AppState>>, bytes: Bytes) ->
         "saved": true
     })))
     .into_response()
+}
+
+async fn kvm_service_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!state.core.kvm_service_enabled.load(Ordering::Relaxed));
+
+    if let Err(err) = state.set_kvm_service_enabled(enabled).await {
+        return api_error(WhooshErrorCode::Dsk500IoFailure, err);
+    }
+    if enabled {
+        let _ = state.core.probe_kvm_peers().await;
+    }
+    Json(ApiResponse::ok(state.build_kvm_state_json())).into_response()
+}
+
+async fn kvm_probe_peers_handler(State(state): State<Arc<AppState>>) -> Response {
+    let eligible_peers = state.core.probe_kvm_peers().await;
+    Json(ApiResponse::ok(json!({
+        "eligible_peers": eligible_peers
+    })))
+    .into_response()
+}
+
+async fn kvm_session_request_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let target_peer_id = body
+        .get("target_peer_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if target_peer_id.is_empty() {
+        return api_error(WhooshErrorCode::Hw404DeviceNotFound, "请选择目标跨屏设备");
+    }
+    let placement = body
+        .get("placement")
+        .and_then(|v| v.as_str())
+        .unwrap_or("right")
+        .to_string();
+    if !matches!(placement.as_str(), "left" | "right" | "top" | "bottom") {
+        return api_error(WhooshErrorCode::Kvm400ScreenOverlap, "无效的屏幕方位参数");
+    }
+    let clipboard_sync = body
+        .get("clipboard_sync")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let edge_debounce_ms = body
+        .get("edge_debounce_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120) as u32;
+
+    let screens_rects: Vec<ScreenRect> = body
+        .get("screens")
+        .and_then(|v| serde_json::from_value::<Vec<ScreenRect>>(v.clone()).ok())
+        .unwrap_or_default();
+
+    let final_rects = if screens_rects.is_empty() {
+        let (lw, lh) = state
+            .core
+            .kvm_local_screen
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((2560, 1440));
+        let (rw, rh) = state
+            .core
+            .kvm_peer_probes
+            .get(target_peer_id)
+            .map(|p| (p.screen_width, p.screen_height))
+            .unwrap_or((1920, 1080));
+        let (rx, ry) = match placement.as_str() {
+            "left" => (-rw, 0),
+            "top" => (0, -rh),
+            "bottom" => (0, lh),
+            _ => (lw, 0),
+        };
+        vec![
+            ScreenRect {
+                id: "local".into(),
+                label: "本机 (主控)".into(),
+                role: "controller".into(),
+                x: 0,
+                y: 0,
+                width: lw,
+                height: lh,
+                edge_hint: placement.clone(),
+            },
+            ScreenRect {
+                id: target_peer_id.to_string(),
+                label: "目标设备 (被控)".into(),
+                role: "controlled".into(),
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+                edge_hint: placement.clone(),
+            },
+        ]
+    } else {
+        screens_rects
+    };
+
+    if let Err(e) = validate_kvm_layout(&final_rects) {
+        return api_error(e, "显示器编排存在重叠或无效分辨率 (KVM_400)");
+    }
+
+    let screens_json: Vec<Value> = final_rects
+        .iter()
+        .filter_map(|s| serde_json::to_value(s).ok())
+        .collect();
+
+    state.kvm_tx_packets.store(0, Ordering::Relaxed);
+    match state
+        .core
+        .send_kvm_arrange_offer(
+            target_peer_id,
+            placement,
+            screens_json,
+            clipboard_sync,
+            edge_debounce_ms,
+        )
+        .await
+    {
+        Ok(session) => Json(ApiResponse::ok(json!({ "session": session }))).into_response(),
+        Err((code, msg)) => api_error(code, msg),
+    }
+}
+
+async fn kvm_session_respond_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let session_id = body
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let accepted = body
+        .get("accepted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if accepted {
+        if let Err(err) = state.set_kvm_service_enabled(true).await {
+            return api_error(WhooshErrorCode::Dsk500IoFailure, err);
+        }
+    }
+
+    match state
+        .core
+        .respond_kvm_arrange_offer(session_id, accepted, reason)
+        .await
+    {
+        Ok(session) => Json(ApiResponse::ok(json!({
+            "accepted": accepted,
+            "session": session
+        })))
+        .into_response(),
+        Err((code, msg)) => api_error(code, msg),
+    }
+}
+
+async fn kvm_session_stop_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    // Best-effort panic release datagram if controller is stopping an active session
+    let _ = state
+        .send_kvm_datagram_for_active_session(KvmDatagram {
+            kind: 0xFF,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .await;
+    {
+        let mut cli_guard = state.kvm_relay_client.lock().await;
+        *cli_guard = None;
+    }
+    let _ = state.core.stop_kvm_session(reason).await;
+    Json(ApiResponse::ok(json!({ "stopped": true }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct KvmInputPayload {
+    kind: u8,
+    #[serde(default)]
+    dx: i16,
+    #[serde(default)]
+    dy: i16,
+    #[serde(default)]
+    wheel: i16,
+    #[serde(default)]
+    keycode: u32,
+    #[serde(default)]
+    modifiers: u16,
+}
+
+async fn kvm_send_input_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let Ok(payload) = serde_json::from_slice::<KvmInputPayload>(&bytes) else {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "输入数据包格式无效");
+    };
+    let dg = KvmDatagram {
+        kind: payload.kind,
+        dx: payload.dx,
+        dy: payload.dy,
+        wheel: payload.wheel,
+        keycode: payload.keycode,
+        modifiers: payload.modifiers,
+    };
+    match state.send_kvm_datagram_for_active_session(dg).await {
+        Ok(()) => Json(ApiResponse::ok(json!({ "sent": true }))).into_response(),
+        Err(msg) => api_error(WhooshErrorCode::Kvm403PermissionRequired, msg),
+    }
+}
+
+async fn kvm_ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    ws.on_upgrade(move |socket| handle_kvm_ws_socket(socket, state))
+}
+
+async fn handle_kvm_ws_socket(socket: WebSocket, state: Arc<AppState>) {
+    let (_sender, mut receiver) = socket.split();
+    while let Some(Ok(msg)) = receiver.next().await {
+        match msg {
+            Message::Text(txt) => {
+                if let Ok(payload) = serde_json::from_str::<KvmInputPayload>(&txt) {
+                    let dg = KvmDatagram {
+                        kind: payload.kind,
+                        dx: payload.dx,
+                        dy: payload.dy,
+                        wheel: payload.wheel,
+                        keycode: payload.keycode,
+                        modifiers: payload.modifiers,
+                    };
+                    let _ = state.send_kvm_datagram_for_active_session(dg).await;
+                }
+            }
+            Message::Binary(bin) => {
+                if let Ok(dg) = KvmDatagram::decode(&bin) {
+                    let _ = state.send_kvm_datagram_for_active_session(dg).await;
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
 }
 
 fn percent_decode_str(input: &str) -> String {
@@ -1657,9 +2108,16 @@ async fn update_prefs_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
     {
         prefs.encrypt_file_transfer = enc;
     }
+    let lan_changed = body.get("lan_discoverable").and_then(|v| v.as_bool());
+    if let Some(lan) = lan_changed {
+        prefs.lan_discoverable = lan;
+    }
 
     if let Err(e) = state.core.store.save_prefs(&prefs) {
         return api_error(e, "保存配置失败");
+    }
+    if let Some(lan) = lan_changed {
+        state.core.apply_lan_discoverable(lan);
     }
 
     Json(ApiResponse::ok(json!({
@@ -3590,5 +4048,202 @@ mod tests {
         assert_eq!(j_json["data"]["direct_peer"]["ip_addr"], "127.0.0.1");
         assert_eq!(j_json["data"]["direct_peer"]["tcp_port"], mob_port);
         accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kvm_service_arrange_confirm_and_udp_input_delivery() {
+        let store_a = Arc::new(whoosh_core::WhooshStore::open(None).unwrap());
+        let store_b = Arc::new(whoosh_core::WhooshStore::open(None).unwrap());
+        let node_a = WhooshCoreNode::start(store_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(store_b.clone(), 0, 0, false).await.unwrap();
+        let id_b = store_b.get_identity().unwrap();
+
+        let state_a = AppState::new(node_a.clone());
+        let state_b = AppState::new(node_b.clone());
+        let app_a = build_app(state_a.clone());
+        let app_b = build_app(state_b.clone());
+
+        node_a.record_beacon(
+            LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Desktop B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        // 1. Enable KVM service on both A and B
+        for app in [&app_a, &app_b] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/ipc/kvm.service")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "enabled": true }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        // 2. Probe peers from A -> finds B with real latency and udp_port
+        let probe_res = app_a
+            .clone()
+            .oneshot(Request::post("/v1/ipc/kvm.probe_peers").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(probe_res.status(), StatusCode::OK);
+        let p_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(probe_res.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        let peers = p_json["data"]["eligible_peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0]["kvm_service_enabled"], true);
+        assert!(peers[0]["latency_ms"].as_u64().unwrap() >= 1);
+
+        // 3. Request arrangement from A
+        let req_res = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/kvm.session.request")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_peer_id": id_b.peer_id,
+                            "placement": "right",
+                            "clipboard_sync": true,
+                            "edge_debounce_ms": 120
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_res.status(), StatusCode::OK);
+        let r_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(req_res.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        let session_id = r_json["data"]["session"]["session_id"].as_str().unwrap().to_string();
+
+        // 4. B confirms arrangement via HTTP endpoint
+        let resp_res = app_b
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/kvm.session.respond")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "session_id": session_id, "accepted": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_res.status(), StatusCode::OK);
+
+        // 5. A sends mouse move via /ipc/kvm.send_input -> B receives via real UDP relay
+        let in_res = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/kvm.send_input")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "kind": 1, "dx": 25, "dy": -10 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_res.status(), StatusCode::OK);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(state_a.kvm_tx_packets.load(Ordering::Relaxed), 1);
+        assert_eq!(state_b.kvm_input_sink.total_applied.load(Ordering::Relaxed), 1);
+
+        // 6. Stop session from A -> sends 0xFF panic release + closes B's session
+        let stop_res = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/kvm.session.stop")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_res.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!node_b.kvm_active_gate.load(Ordering::Relaxed));
+        assert!(node_b.kvm_session.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn prefs_lan_discoverable_toggle_persists_and_evicts_passive_peers() {
+        let store = Arc::new(whoosh_core::WhooshStore::open(None).unwrap());
+        let node = WhooshCoreNode::start(store.clone(), 0, 0, false).await.unwrap();
+        let app = build_app(AppState::new(node.clone()));
+
+        node.record_beacon(
+            LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_lan_passive".into(),
+                display_name: "LAN Passive".into(),
+                device_type: "desktop".into(),
+                fingerprint: "sha256:lanpassive".into(),
+                tcp_port: 42001,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "192.168.1.50".into(),
+        );
+        node.record_direct_peer(
+            LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_qr_invited".into(),
+                display_name: "QR Invited".into(),
+                device_type: "mobile".into(),
+                fingerprint: "sha256:qrinvited".into(),
+                tcp_port: 42002,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "192.168.1.51".into(),
+        );
+
+        let upd = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_update_desktop_prefs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "lan_discoverable": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd.status(), StatusCode::OK);
+
+        let list = app
+            .clone()
+            .oneshot(Request::get("/v1/ipc/discovery.list_peers").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let l_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(l_json["data"]["lan_discoverable"], false);
+        let peers = l_json["data"]["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0]["peer_id"], "peer_qr_invited");
     }
 }

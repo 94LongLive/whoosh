@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod identity;
+pub mod kvm;
 pub mod lan_p2p;
 pub mod store;
 
@@ -9,6 +10,7 @@ use whoosh_protocol::TransportKind;
 pub use chat::{ChatAttachment, ChatConversation, ChatMember, ChatMessage, ChatProfile};
 
 pub use identity::{default_inbox_dir, real_host_display_name, DeviceIdentity};
+pub use kvm::{is_kvm_eligible_device_type, KvmActiveSession, KvmPeerProbe, KvmSessionOffer};
 pub use lan_p2p::{
     beacon_from_mdns_properties, build_mdns_properties, derive_tofu_pin, format_speed_label,
     LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView, WhooshCoreNode, MDNS_SERVICE_TYPE,
@@ -516,5 +518,199 @@ mod tests {
             send_err.unwrap_err(),
             whoosh_protocol::WhooshErrorCode::Hw404DeviceNotFound
         );
+    }
+
+    #[tokio::test]
+    async fn kvm_probe_arrange_confirm_reject_and_stop_lifecycle() {
+        use std::sync::atomic::Ordering;
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+
+        let id_b = s_b.get_identity().unwrap();
+        assert!(is_kvm_eligible_device_type("desktop"));
+        assert!(!is_kvm_eligible_device_type("mobile"));
+
+        // Register desktop peer B and an ineligible mobile peer on node A
+        node_a.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Studio B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+        node_a.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_mobile_ignored".into(),
+                display_name: "Phone Ignored".into(),
+                device_type: "mobile".into(),
+                fingerprint: "sha256:mob".into(),
+                tcp_port: 55555,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        // 1. Probe while B's KVM service is OFF -> real latency, service disabled
+        node_a.kvm_service_enabled.store(true, Ordering::Relaxed);
+        let probes1 = node_a.probe_kvm_peers().await;
+        assert_eq!(probes1.len(), 1);
+        assert_eq!(probes1[0].peer_id, id_b.peer_id);
+        assert!(probes1[0].reachable);
+        assert!(probes1[0].latency_ms.is_some());
+        assert!(!probes1[0].kvm_service_enabled);
+
+        // 2. Request arrangement while B's service is OFF -> rejected cleanly
+        let err = node_a
+            .send_kvm_arrange_offer(&id_b.peer_id, "right".into(), vec![], true, 120)
+            .await
+            .unwrap_err();
+        assert!(err.1.contains("对方尚未开启跨屏服务"));
+
+        // 3. Turn ON B's KVM service -> probe reflects ready + UDP port
+        node_b.kvm_service_enabled.store(true, Ordering::Relaxed);
+        node_b.kvm_udp_port.store(49123, Ordering::Relaxed);
+        let probes2 = node_a.probe_kvm_peers().await;
+        assert!(probes2[0].kvm_service_enabled);
+        assert_eq!(probes2[0].kvm_udp_port, 49123);
+
+        // 4. Send arrangement offer -> B sees pending_incoming -> B rejects
+        let pending = node_a
+            .send_kvm_arrange_offer(&id_b.peer_id, "right".into(), vec![], true, 120)
+            .await
+            .unwrap();
+        assert_eq!(pending.status, "pending_outgoing");
+        let b_offer = node_b.kvm_pending_incoming.lock().unwrap().clone().unwrap();
+        assert_eq!(b_offer.session_id, pending.session_id);
+
+        let rej = node_b
+            .respond_kvm_arrange_offer(&b_offer.session_id, false, Some("暂不方便".into()))
+            .await
+            .unwrap();
+        assert!(rej.is_none());
+        assert!(!node_b.kvm_active_gate.load(Ordering::Relaxed));
+        let a_after_rej = node_a.kvm_session.lock().unwrap().clone().unwrap();
+        assert_eq!(a_after_rej.status, "rejected");
+
+        // 5. Re-send arrangement offer -> B accepts -> both active and gate open
+        let pending2 = node_a
+            .send_kvm_arrange_offer(&id_b.peer_id, "left".into(), vec![], true, 80)
+            .await
+            .unwrap();
+        let b_active = node_b
+            .respond_kvm_arrange_offer(&pending2.session_id, true, None)
+            .await
+            .unwrap()
+            .expect("accepted session");
+        assert_eq!(b_active.status, "active");
+        assert!(node_b.kvm_active_gate.load(Ordering::Relaxed));
+        let a_active = node_a.kvm_session.lock().unwrap().clone().unwrap();
+        assert_eq!(a_active.status, "active");
+        assert_eq!(a_active.peer_udp_port, 49123);
+
+        // 6. Stop session from A -> both cleared and B's gate closed
+        node_a.stop_kvm_session(Some("测试结束".into())).await;
+        assert!(node_a.kvm_session.lock().unwrap().is_none());
+        assert!(node_b.kvm_session.lock().unwrap().is_none());
+        assert!(!node_b.kvm_active_gate.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn lan_discoverable_toggle_blocks_passive_beacons_but_allows_invited_peers() {
+        let store = Arc::new(WhooshStore::open(None).unwrap());
+        let node = WhooshCoreNode::start(store.clone(), 0, 0, false).await.unwrap();
+        assert!(node.is_lan_discoverable());
+
+        // Passive LAN beacon and direct invited peer both added while discoverable
+        node.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_passive_1".into(),
+                display_name: "Passive Peer".into(),
+                device_type: "desktop".into(),
+                fingerprint: "sha256:passive1".into(),
+                tcp_port: 41001,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "192.168.1.20".into(),
+        );
+        node.record_direct_peer(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_invited_1".into(),
+                display_name: "Invited Peer".into(),
+                device_type: "desktop".into(),
+                fingerprint: "sha256:invited1".into(),
+                tcp_port: 41002,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "192.168.1.21".into(),
+        );
+        assert_eq!(node.list_online_peers().len(), 2);
+
+        // Disable LAN discoverability -> passive peer evicted, invited peer preserved
+        let mut prefs = store.get_prefs().unwrap();
+        prefs.lan_discoverable = false;
+        store.save_prefs(&prefs).unwrap();
+        node.apply_lan_discoverable(false);
+
+        let after_disable = node.list_online_peers();
+        assert_eq!(after_disable.len(), 1);
+        assert_eq!(after_disable[0].peer_id, "peer_invited_1");
+
+        // New passive beacon while disabled is ignored, while new invited peer succeeds
+        node.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_passive_2".into(),
+                display_name: "Passive Peer 2".into(),
+                device_type: "desktop".into(),
+                fingerprint: "sha256:passive2".into(),
+                tcp_port: 41003,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "192.168.1.22".into(),
+        );
+        node.record_direct_peer(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_invited_2".into(),
+                display_name: "Invited Peer 2".into(),
+                device_type: "mobile".into(),
+                fingerprint: "sha256:invited2".into(),
+                tcp_port: 41004,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "192.168.1.23".into(),
+        );
+
+        let ids: Vec<String> = node
+            .list_online_peers()
+            .into_iter()
+            .map(|p| p.peer_id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"peer_invited_1".to_string()));
+        assert!(ids.contains(&"peer_invited_2".to_string()));
     }
 }

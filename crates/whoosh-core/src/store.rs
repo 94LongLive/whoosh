@@ -60,6 +60,10 @@ fn default_encrypt_file_transfer() -> bool {
     true
 }
 
+fn default_lan_discoverable() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPrefs {
     pub device_name: String,
@@ -71,6 +75,8 @@ pub struct DesktopPrefs {
     pub default_target_device: String,
     #[serde(default = "default_encrypt_file_transfer")]
     pub encrypt_file_transfer: bool,
+    #[serde(default = "default_lan_discoverable")]
+    pub lan_discoverable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +224,7 @@ impl WhooshStore {
                 floating_island_enabled: false,
                 default_target_device: String::new(),
                 encrypt_file_transfer: true,
+                lan_discoverable: true,
             };
             let json = serde_json::to_string(&prefs).unwrap();
             conn.execute(

@@ -215,17 +215,34 @@ impl KvmInputSink for RecordingInputSink {
 
 /// Cross-platform OS input dispatcher that records recent datagrams, handles `0xFF` panic release,
 /// and optionally injects native HID events (`CoreGraphics` on macOS, `SendInput` on Windows).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OsInputSink {
     pub inject_os: bool,
+    pub active_gate: Arc<AtomicBool>,
     pub panic_releases: AtomicU64,
     pub total_applied: AtomicU64,
+}
+
+impl Default for OsInputSink {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl OsInputSink {
     pub fn new(inject_os: bool) -> Self {
         Self {
             inject_os,
+            active_gate: Arc::new(AtomicBool::new(true)),
+            panic_releases: AtomicU64::new(0),
+            total_applied: AtomicU64::new(0),
+        }
+    }
+
+    pub fn new_gated(inject_os: bool, active_gate: Arc<AtomicBool>) -> Self {
+        Self {
+            inject_os,
+            active_gate,
             panic_releases: AtomicU64::new(0),
             total_applied: AtomicU64::new(0),
         }
@@ -253,12 +270,30 @@ impl OsInputSink {
 
 impl KvmInputSink for OsInputSink {
     fn apply(&self, datagram: KvmDatagram) -> Result<(), String> {
+        if datagram.kind != 0xFF && !self.active_gate.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         self.total_applied.fetch_add(1, Ordering::Relaxed);
         if datagram.kind == 0xFF {
             self.panic_releases.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
         self.dispatch_os(datagram)
+    }
+}
+
+pub fn check_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        unsafe { AXIsProcessTrusted() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
     }
 }
 
@@ -304,9 +339,42 @@ mod macos_hid {
     }
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+    const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
     const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+
+    fn post_mouse_button(down_type: u32, up_type: u32, button: u32, modifiers: u16) {
+        unsafe {
+            let cur_ev = CGEventCreate(std::ptr::null());
+            if cur_ev.is_null() {
+                return;
+            }
+            let pt = CGEventGetLocation(cur_ev);
+            CFRelease(cur_ev);
+            if modifiers == 0 || modifiers == 1 {
+                let down = CGEventCreateMouseEvent(std::ptr::null(), down_type, pt, button);
+                if !down.is_null() {
+                    CGEventPost(K_CG_HID_EVENT_TAP, down);
+                    CFRelease(down);
+                }
+            }
+            if modifiers == 0 || modifiers == 2 {
+                let up = CGEventCreateMouseEvent(std::ptr::null(), up_type, pt, button);
+                if !up.is_null() {
+                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CFRelease(up);
+                }
+            }
+        }
+    }
 
     pub fn inject(dg: KvmDatagram) {
         unsafe {
@@ -353,6 +421,46 @@ mod macos_hid {
                         CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
                         CFRelease(down_ev);
                     }
+                    let up_ev = CGEventCreateKeyboardEvent(
+                        std::ptr::null(),
+                        (dg.keycode & 0xFFFF) as u16,
+                        false,
+                    );
+                    if !up_ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
+                        CFRelease(up_ev);
+                    }
+                }
+                4 => post_mouse_button(
+                    K_CG_EVENT_LEFT_MOUSE_DOWN,
+                    K_CG_EVENT_LEFT_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                    dg.modifiers,
+                ),
+                5 => post_mouse_button(
+                    K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                    K_CG_EVENT_RIGHT_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_RIGHT,
+                    dg.modifiers,
+                ),
+                6 => post_mouse_button(
+                    K_CG_EVENT_OTHER_MOUSE_DOWN,
+                    K_CG_EVENT_OTHER_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_CENTER,
+                    dg.modifiers,
+                ),
+                7 => {
+                    let down_ev = CGEventCreateKeyboardEvent(
+                        std::ptr::null(),
+                        (dg.keycode & 0xFFFF) as u16,
+                        true,
+                    );
+                    if !down_ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
+                        CFRelease(down_ev);
+                    }
+                }
+                8 => {
                     let up_ev = CGEventCreateKeyboardEvent(
                         std::ptr::null(),
                         (dg.keycode & 0xFFFF) as u16,
@@ -416,8 +524,42 @@ mod windows_hid {
     const INPUT_MOUSE: u32 = 0;
     const INPUT_KEYBOARD: u32 = 1;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+    fn send_mouse_btn(down_flag: u32, up_flag: u32, modifiers: u16) {
+        unsafe {
+            let mut flags = 0u32;
+            if modifiers == 0 || modifiers == 1 {
+                flags |= down_flag;
+            }
+            if modifiers == 0 || modifiers == 2 {
+                flags |= up_flag;
+            }
+            if flags != 0 {
+                let input = Input {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: 0,
+                            dy: 0,
+                            mouse_data: 0,
+                            dw_flags: flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                };
+                SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+            }
+        }
+    }
 
     pub fn inject(dg: KvmDatagram) {
         unsafe {
@@ -483,6 +625,41 @@ mod windows_hid {
                         },
                     ];
                     SendInput(2, inputs.as_ptr(), std::mem::size_of::<Input>() as i32);
+                }
+                4 => send_mouse_btn(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, dg.modifiers),
+                5 => send_mouse_btn(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, dg.modifiers),
+                6 => send_mouse_btn(MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, dg.modifiers),
+                7 => {
+                    let vk = (dg.keycode & 0xFFFF) as u16;
+                    let input = Input {
+                        r#type: INPUT_KEYBOARD,
+                        u: InputUnion {
+                            ki: KeybdInput {
+                                w_vk: vk,
+                                w_scan: 0,
+                                dw_flags: 0,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    };
+                    SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+                }
+                8 => {
+                    let vk = (dg.keycode & 0xFFFF) as u16;
+                    let input = Input {
+                        r#type: INPUT_KEYBOARD,
+                        u: InputUnion {
+                            ki: KeybdInput {
+                                w_vk: vk,
+                                w_scan: 0,
+                                dw_flags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    };
+                    SendInput(1, &input, std::mem::size_of::<Input>() as i32);
                 }
                 _ => {}
             }
@@ -708,5 +885,47 @@ mod tests {
         .unwrap();
         assert_eq!(sink.total_applied.load(Ordering::Relaxed), 2);
         assert_eq!(sink.panic_releases.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn os_input_sink_gated_drops_when_inactive_and_applies_when_active() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let sink = OsInputSink::new_gated(false, gate.clone());
+
+        sink.apply(KvmDatagram {
+            kind: 1,
+            dx: 12,
+            dy: 8,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(sink.total_applied.load(Ordering::Relaxed), 0);
+
+        // Panic release 0xFF passes even when gate is inactive
+        sink.apply(KvmDatagram {
+            kind: 0xFF,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(sink.total_applied.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.panic_releases.load(Ordering::Relaxed), 1);
+
+        gate.store(true, Ordering::SeqCst);
+        sink.apply(KvmDatagram {
+            kind: 4,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 1,
+        })
+        .unwrap();
+        assert_eq!(sink.total_applied.load(Ordering::Relaxed), 2);
     }
 }
