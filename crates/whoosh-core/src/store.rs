@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +31,10 @@ pub struct PeerDevice {
     pub http_port: u16,
     pub accent_hex: String,
     pub badge_hex: String,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default)]
+    pub error_message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +56,10 @@ pub struct TransferRecord {
     pub received_bytes: u64,
 }
 
+fn default_encrypt_file_transfer() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPrefs {
     pub device_name: String,
@@ -60,6 +69,8 @@ pub struct DesktopPrefs {
     pub active_skin: String,
     pub floating_island_enabled: bool,
     pub default_target_device: String,
+    #[serde(default = "default_encrypt_file_transfer")]
+    pub encrypt_file_transfer: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,9 +150,38 @@ impl WhooshStore {
               k TEXT PRIMARY KEY,
               v TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_conversations (
+              chat_id TEXT PRIMARY KEY,
+              chat_type TEXT NOT NULL,
+              title TEXT NOT NULL,
+              members_json TEXT NOT NULL,
+              group_key_b64 TEXT NOT NULL,
+              unread_count INTEGER NOT NULL DEFAULT 0,
+              updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+              msg_id TEXT PRIMARY KEY,
+              chat_id TEXT NOT NULL,
+              sender_peer_id TEXT NOT NULL,
+              sender_nickname TEXT NOT NULL,
+              sender_avatar TEXT NOT NULL,
+              sender_avatar_color TEXT NOT NULL,
+              text TEXT NOT NULL,
+              encrypted INTEGER NOT NULL DEFAULT 1,
+              burn_after_read INTEGER NOT NULL DEFAULT 0,
+              burn_seconds INTEGER NOT NULL DEFAULT 0,
+              revealed_at_ms INTEGER,
+              burned INTEGER NOT NULL DEFAULT 0,
+              outgoing INTEGER NOT NULL DEFAULT 0,
+              sent_at_ms INTEGER NOT NULL,
+              attachment_json TEXT
+            );
             "#,
         )
         .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN attachment_json TEXT", []);
 
         let has_id: i64 = conn
             .query_row(
@@ -177,6 +217,7 @@ impl WhooshStore {
                 active_skin: "Periwinkle & Sakura".to_string(),
                 floating_island_enabled: false,
                 default_target_device: String::new(),
+                encrypt_file_transfer: true,
             };
             let json = serde_json::to_string(&prefs).unwrap();
             conn.execute(
@@ -202,6 +243,7 @@ impl WhooshStore {
     }
 
     pub fn list_trusted_peers(&self) -> Result<Vec<PeerDevice>, WhooshErrorCode> {
+        let remarks = self.get_peer_remarks();
         let conn = self.conn.lock().map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
         let mut stmt = conn
             .prepare(
@@ -213,8 +255,9 @@ impl WhooshStore {
             .query_map([], |row| {
                 let tr_s: String = row.get(4)?;
                 let tl_s: String = row.get(5)?;
+                let pid: String = row.get(0)?;
                 Ok(PeerDevice {
-                    peer_id: row.get(0)?,
+                    peer_id: pid.clone(),
                     display_name: row.get(1)?,
                     device_type: row.get(2)?,
                     fingerprint: row.get(3)?,
@@ -229,6 +272,8 @@ impl WhooshStore {
                     http_port: 0,
                     accent_hex: row.get(7)?,
                     badge_hex: row.get(8)?,
+                    remark: remarks.get(&pid).cloned().unwrap_or_default(),
+                    error_message: String::new(),
                 })
             })
             .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
@@ -237,6 +282,37 @@ impl WhooshStore {
             out.push(r.map_err(|_| WhooshErrorCode::Dsk500IoFailure)?);
         }
         Ok(out)
+    }
+
+    pub fn get_peer_remarks(&self) -> HashMap<String, String> {
+        self.get_kv_json::<HashMap<String, String>>("peer_remarks")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn set_peer_remark(
+        &self,
+        peer_id: &str,
+        remark: &str,
+    ) -> Result<HashMap<String, String>, WhooshErrorCode> {
+        let mut map = self.get_peer_remarks();
+        let trimmed = remark.trim();
+        if trimmed.is_empty() {
+            map.remove(peer_id);
+        } else {
+            map.insert(peer_id.to_string(), trimmed.to_string());
+        }
+        self.put_kv_json("peer_remarks", &map)?;
+        Ok(map)
+    }
+
+    pub(crate) fn with_conn<F, R>(&self, f: F) -> Result<R, WhooshErrorCode>
+    where
+        F: FnOnce(&Connection) -> Result<R, WhooshErrorCode>,
+    {
+        let conn = self.conn.lock().map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        f(&conn)
     }
 
     pub fn upsert_trusted_peer(&self, peer: &PeerDevice) -> Result<(), WhooshErrorCode> {
@@ -370,6 +446,40 @@ impl WhooshStore {
         conn.execute("DELETE FROM transfer_history", [])
             .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
         Ok(())
+    }
+
+    pub fn delete_transfers(
+        &self,
+        ids: &[String],
+        delete_local_files: bool,
+    ) -> Result<usize, WhooshErrorCode> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        if delete_local_files {
+            for id in ids {
+                if let Ok(Some(path)) = conn.query_row(
+                    "SELECT saved_path FROM transfer_history WHERE transfer_id = ?1",
+                    params![id],
+                    |r| r.get::<_, Option<String>>(0),
+                ) {
+                    if !path.is_empty() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+        let mut removed = 0usize;
+        for id in ids {
+            removed += conn
+                .execute(
+                    "DELETE FROM transfer_history WHERE transfer_id = ?1",
+                    params![id],
+                )
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        }
+        Ok(removed)
     }
 
     pub fn get_checkpoint(&self, offer_id: &str, item_id: u32) -> Result<Option<ResumeCheckpoint>, WhooshErrorCode> {

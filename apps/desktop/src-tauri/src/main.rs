@@ -120,6 +120,7 @@ fn spawn_backend_threads() {
                 .route("/desktop/open-inbox", post(open_inbox_handler))
                 .route("/desktop/pick-folder", get(pick_folder_handler))
                 .route("/desktop/pick-files", get(pick_files_handler))
+                .route("/desktop/read-clipboard", get(read_clipboard_handler))
                 .nest_service("/", ServeDir::new(dist_dir))
                 .with_state(state)
                 .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any));
@@ -148,8 +149,8 @@ fn main() {
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("whoosh!")
-        .with_inner_size(LogicalSize::new(1120.0, 740.0))
-        .with_min_inner_size(LogicalSize::new(880.0, 620.0))
+        .with_inner_size(LogicalSize::new(1140.0, 760.0))
+        .with_min_inner_size(LogicalSize::new(1020.0, 680.0))
         .build(&event_loop)
         .expect("create native OS desktop window");
 
@@ -173,6 +174,9 @@ fn main() {
     let _webview = WebViewBuilder::new()
         .with_url("http://127.0.0.1:14200")
         .with_devtools(cfg!(debug_assertions))
+        .with_initialization_script(
+            "document.addEventListener('contextmenu', function(e) { e.preventDefault(); }, true);",
+        )
         .build(&window)
         .expect("build native wry WebView");
 
@@ -286,7 +290,7 @@ fn main() {
             Some(Accelerator::new(Modifiers::META, Code::Digit3)),
         );
         let tab_hw_item = MenuItem::new(
-            "USB / BLE Direct",
+            "Chat",
             true,
             Some(Accelerator::new(Modifiers::META, Code::Digit4)),
         );
@@ -381,7 +385,7 @@ fn main() {
                 } else if app_menu_bindings.tab_kvm_id.as_ref() == Some(id) {
                     Some("tab-kvm")
                 } else if app_menu_bindings.tab_hw_id.as_ref() == Some(id) {
-                    Some("tab-hw")
+                    Some("tab-chat")
                 } else {
                     None
                 };
@@ -475,4 +479,39 @@ async fn pick_files_handler() -> Json<Value> {
         .map(|f| f.path().to_string_lossy().to_string())
         .collect();
     Json(json!({ "paths": paths }))
+}
+
+async fn read_clipboard_handler() -> Json<Value> {
+    let mut text = String::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("pbpaste").output() {
+            if out.status.success() {
+                text = String::from_utf8_lossy(&out.stdout).to_string();
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("xclip")
+            .args(["-o", "-selection", "clipboard"])
+            .output()
+        {
+            if out.status.success() {
+                text = String::from_utf8_lossy(&out.stdout).to_string();
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .output()
+        {
+            if out.status.success() {
+                text = String::from_utf8_lossy(&out.stdout).to_string();
+            }
+        }
+    }
+    Json(json!({ "text": text }))
 }

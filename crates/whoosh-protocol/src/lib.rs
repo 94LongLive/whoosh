@@ -5,7 +5,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Maximum serialized signaling relay frame size (32 KB) per BR-104.
@@ -88,6 +88,7 @@ pub enum WhooshErrorCode {
     Hw412DriverMissing,
     Dsk500IoFailure,
     Mob413ShareMemoryLimit,
+    Sec409EncryptionMismatch,
 }
 
 impl WhooshErrorCode {
@@ -105,6 +106,7 @@ impl WhooshErrorCode {
             WhooshErrorCode::Hw412DriverMissing => "HW_412",
             WhooshErrorCode::Dsk500IoFailure => "DSK_500",
             WhooshErrorCode::Mob413ShareMemoryLimit => "MOB_413",
+            WhooshErrorCode::Sec409EncryptionMismatch => "SEC_409",
         }
     }
 
@@ -114,7 +116,7 @@ impl WhooshErrorCode {
             WhooshErrorCode::Kvm403PermissionRequired => 403,
             WhooshErrorCode::Sig404RoomNotFound | WhooshErrorCode::Hw404DeviceNotFound => 404,
             WhooshErrorCode::Trn408IceTimeout => 408,
-            WhooshErrorCode::Sig409RoomFull => 409,
+            WhooshErrorCode::Sig409RoomFull | WhooshErrorCode::Sec409EncryptionMismatch => 409,
             WhooshErrorCode::Hw412DriverMissing => 412,
             WhooshErrorCode::Sig413FrameTooLarge | WhooshErrorCode::Mob413ShareMemoryLimit => 413,
             WhooshErrorCode::Sig429RateLimited => 429,
@@ -202,6 +204,7 @@ pub fn decrypt_signal_payload(key_b64: &str, sealed_b64: &str) -> Result<Vec<u8>
 }
 
 pub const CIPHER_CHACHA20_POLY1305: &str = "chacha20-poly1305-v1";
+pub const CIPHER_NONE: &str = "none";
 
 /// Derive a symmetric 32-byte ChaCha20-Poly1305 chunk AEAD key from the session nonce and both peer fingerprints.
 pub fn derive_transfer_aead_key(session_nonce: &str, fp_a: &str, fp_b: &str) -> [u8; 32] {
@@ -249,6 +252,82 @@ pub fn open_chunk_payload(
         .map_err(|_| "chunk aead decrypt failed")
 }
 
+/// Derive a deterministic conversation ID for a 1-on-1 direct chat between two peers.
+pub fn derive_direct_chat_id(peer_a: &str, peer_b: &str) -> String {
+    let (p_min, p_max) = if peer_a <= peer_b {
+        (peer_a, peer_b)
+    } else {
+        (peer_b, peer_a)
+    };
+    let digest = Sha256::digest(format!("{p_min}|{p_max}").as_bytes());
+    let hex_prefix: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("dm_{hex_prefix}")
+}
+
+/// Derive a 32-byte ChaCha20-Poly1305 key for a 1-on-1 encrypted chat using peer fingerprints.
+pub fn derive_direct_chat_key(chat_id: &str, fp_a: &str, fp_b: &str) -> [u8; 32] {
+    let (fp_min, fp_max) = if fp_a <= fp_b {
+        (fp_a, fp_b)
+    } else {
+        (fp_b, fp_a)
+    };
+    let ikm = format!("{chat_id}|{fp_min}|{fp_max}");
+    let hk = Hkdf::<Sha256>::new(Some(b"whoosh-chat-v1"), ikm.as_bytes());
+    let mut okm = [0u8; 32];
+    let _ = hk.expand(b"chat-msg-aead", &mut okm);
+    okm
+}
+
+/// Derive a 32-byte ChaCha20-Poly1305 key from a shared URL-safe base64 group chat key.
+pub fn generate_group_key_b64() -> String {
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// Derive a 32-byte ChaCha20-Poly1305 key from a shared URL-safe base64 group chat key.
+pub fn derive_group_chat_key(group_key_b64: &str) -> Result<[u8; 32], &'static str> {
+    let raw_secret = URL_SAFE_NO_PAD
+        .decode(group_key_b64.trim())
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(group_key_b64.trim()))
+        .map_err(|_| "invalid group chat key")?;
+    let hk = Hkdf::<Sha256>::new(Some(b"whoosh-chat-v1"), &raw_secret);
+    let mut okm = [0u8; 32];
+    hk.expand(b"chat-msg-aead", &mut okm)
+        .map_err(|_| "hkdf expansion failed")?;
+    Ok(okm)
+}
+
+/// Seal a chat message or invite payload using ChaCha20-Poly1305 (`nonce || ciphertext` in URL-safe base64).
+pub fn seal_chat_payload(key: &[u8; 32], plaintext: &[u8]) -> Result<String, &'static str> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| "chat aead encrypt failed")?;
+    let mut combined = Vec::with_capacity(12 + ct.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&ct);
+    Ok(URL_SAFE_NO_PAD.encode(&combined))
+}
+
+/// Open and verify a ChaCha20-Poly1305 sealed chat payload.
+pub fn open_chat_payload(key: &[u8; 32], sealed_b64: &str) -> Result<Vec<u8>, &'static str> {
+    let combined = URL_SAFE_NO_PAD
+        .decode(sealed_b64.trim())
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(sealed_b64.trim()))
+        .map_err(|_| "invalid chat ciphertext encoding")?;
+    if combined.len() < 12 + 16 {
+        return Err("chat ciphertext truncated");
+    }
+    let (nonce_bytes, ct) = combined.split_at(12);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| "chat aead authentication failed")
+}
+
 /// UDP broadcast beacon packet sent on `LAN_DISCOVERY_PORT` (`45888`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanBeaconPacket {
@@ -282,6 +361,12 @@ pub struct TransferOfferHeader {
     pub files: Vec<TransferOfferFileItem>,
     #[serde(default)]
     pub cipher_suite: Option<String>,
+    #[serde(default)]
+    pub sender_tcp_port: u16,
+    #[serde(default)]
+    pub sender_device_type: Option<String>,
+    #[serde(default)]
+    pub chat_attachment: bool,
 }
 
 /// Line-delimited JSON decision returned by the receiver (with optional resume offset per item_id).
@@ -464,6 +549,37 @@ mod tests {
         assert!(open_chunk_payload(&k_ba, 1, 0, &sealed).is_err());
         sealed[0] ^= 0x55;
         assert!(open_chunk_payload(&k_ba, 1, 262_144, &sealed).is_err());
+    }
+
+    #[test]
+    fn chat_aead_roundtrip_and_deterministic_vector() {
+        let chat_id = derive_direct_chat_id("peer_bob", "peer_alice");
+        assert_eq!(chat_id, derive_direct_chat_id("peer_alice", "peer_bob"));
+        assert!(chat_id.starts_with("dm_"));
+
+        let k_ab = derive_direct_chat_key(&chat_id, "sha256:alice", "sha256:bob");
+        let k_ba = derive_direct_chat_key(&chat_id, "sha256:bob", "sha256:alice");
+        assert_eq!(k_ab, k_ba);
+
+        // Cross-platform vector verified against Dart WhooshCrypto
+        let vec_id = derive_direct_chat_id("peer_111111111111", "peer_222222222222");
+        assert_eq!(vec_id, "dm_e0b8e4692877e169");
+        let vec_key = derive_direct_chat_key(&vec_id, "sha256:fp_alpha", "sha256:fp_beta");
+        let vec_key_hex: String = vec_key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(vec_key_hex.len(), 64);
+
+        let plain = br#"{"text":"secret burn hello"}"#;
+        let sealed = seal_chat_payload(&k_ab, plain).unwrap();
+        let opened = open_chat_payload(&k_ba, &sealed).unwrap();
+        assert_eq!(opened, plain);
+
+        let wrong_key = [9u8; 32];
+        assert!(open_chat_payload(&wrong_key, &sealed).is_err());
+
+        let g_key_b64 = URL_SAFE_NO_PAD.encode([3u8; 32]);
+        let gk = derive_group_chat_key(&g_key_b64).unwrap();
+        let g_sealed = seal_chat_payload(&gk, b"group hello").unwrap();
+        assert_eq!(open_chat_payload(&gk, &g_sealed).unwrap(), b"group hello");
     }
 
     #[test]

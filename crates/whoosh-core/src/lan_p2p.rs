@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use whoosh_protocol::{
     derive_transfer_aead_key, open_chunk_payload, seal_chunk_payload, FileChunkHeader,
     LanBeaconPacket, TransferCompletePacket, TransferDecisionPacket, TransferOfferFileItem,
     TransferOfferHeader, TransferStatus, TransportKind, TrustLevel, WhooshErrorCode,
-    CHUNK_SIZE_BYTES, CIPHER_CHACHA20_POLY1305, LAN_DISCOVERY_PORT,
+    CHUNK_SIZE_BYTES, CIPHER_CHACHA20_POLY1305, CIPHER_NONE, LAN_DISCOVERY_PORT,
 };
 
 use crate::store::{
@@ -30,6 +30,7 @@ use crate::store::{
 pub struct LiveDiscoveredPeer {
     pub device: PeerDevice,
     pub last_seen: Instant,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +47,8 @@ pub struct PendingTofuOfferView {
     pub pair_only: bool,
     #[serde(default)]
     pub already_trusted: bool,
+    #[serde(default)]
+    pub files: Vec<TransferOfferFileItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,10 +183,14 @@ pub struct WhooshCoreNode {
     pub pending_offers: Arc<DashMap<String, PendingTofuEntry>>,
     pub outgoing_pairs: Arc<DashMap<String, OutgoingPairView>>,
     pub active_transfer: Arc<DashMap<String, TransferRecord>>,
+    pub usb_tx_channels: Arc<DashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>,
     pub require_accept_for_trusted: AtomicBool,
     pub tcp_port: u16,
     pub http_port: u16,
     pub peak_speed_mbps: Arc<std::sync::Mutex<f64>>,
+    pub peer_errors: Arc<DashMap<String, String>>,
+    pub system_alerts: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+    pub next_alert_seq: AtomicU64,
 }
 
 impl WhooshCoreNode {
@@ -206,10 +213,14 @@ impl WhooshCoreNode {
             pending_offers: Arc::new(DashMap::new()),
             outgoing_pairs: Arc::new(DashMap::new()),
             active_transfer: Arc::new(DashMap::new()),
+            usb_tx_channels: Arc::new(DashMap::new()),
             require_accept_for_trusted: AtomicBool::new(false),
             tcp_port,
             http_port,
             peak_speed_mbps: Arc::new(std::sync::Mutex::new(0.0)),
+            peer_errors: Arc::new(DashMap::new()),
+            system_alerts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            next_alert_seq: AtomicU64::new(1),
         });
 
         let accept_node = node.clone();
@@ -390,12 +401,17 @@ impl WhooshCoreNode {
                         let _ = tx_sock.send_to(&encoded, target).await;
                     }
                 }
-                // Evict stale offline peers (>12s silent)
+                // Evict stale offline peers (>12s silent), keeping manually pinned LAN direct peers and active USB channels
                 let now = Instant::now();
                 let stale: Vec<String> = tx_node
                     .live_peers
                     .iter()
-                    .filter(|e| now.duration_since(e.value().last_seen) > Duration::from_secs(12))
+                    .filter(|e| {
+                        let is_usb_active = tx_node.usb_tx_channels.contains_key(e.key());
+                        !e.value().pinned
+                            && !is_usb_active
+                            && now.duration_since(e.value().last_seen) > Duration::from_secs(12)
+                    })
                     .map(|e| e.key().clone())
                     .collect();
                 for k in stale {
@@ -406,21 +422,99 @@ impl WhooshCoreNode {
     }
 
     pub fn record_beacon(&self, pkt: LanBeaconPacket, ip_addr: String) {
-        let trust = self
-            .live_peers
-            .get(&pkt.peer_id)
+        self.insert_peer_internal(pkt, ip_addr, false, TransportKind::LanQuic, false);
+    }
+
+    pub fn record_direct_peer(&self, pkt: LanBeaconPacket, ip_addr: String) {
+        self.insert_peer_internal(pkt, ip_addr, true, TransportKind::LanQuic, false);
+    }
+
+    pub fn record_usb_peer(&self, pkt: LanBeaconPacket, ip_addr: String) {
+        self.insert_peer_internal(pkt, ip_addr, true, TransportKind::UsbDirect, true);
+    }
+
+    fn insert_peer_internal(
+        &self,
+        pkt: LanBeaconPacket,
+        ip_addr: String,
+        force_pin: bool,
+        transport: TransportKind,
+        auto_trust_permanent: bool,
+    ) {
+        if transport == TransportKind::LanQuic
+            && self.usb_tx_channels.contains_key(&pkt.peer_id)
+        {
+            if let Some(mut entry) = self.live_peers.get_mut(&pkt.peer_id) {
+                if entry.device.transport == TransportKind::UsbDirect {
+                    entry.last_seen = Instant::now();
+                    return;
+                }
+            }
+        }
+        let existing = self.live_peers.get(&pkt.peer_id);
+        let was_pinned = existing.as_ref().map(|e| e.pinned).unwrap_or(false);
+        let mut trust = existing
+            .as_ref()
             .map(|e| e.device.trust_level)
             .filter(|t| *t == TrustLevel::VerifiedSession)
             .or_else(|| self.store.get_peer_trust(&pkt.peer_id).ok().flatten())
             .unwrap_or(TrustLevel::Unverified);
-        let (accent, badge, hint) = Self::styling_for_peer(&pkt.device_type, trust, &ip_addr);
+        drop(existing);
+
+        if auto_trust_permanent && trust != TrustLevel::Revoked {
+            trust = TrustLevel::TrustedPermanent;
+        }
+
+        let is_pinned = (force_pin || was_pinned) && transport != TransportKind::UsbDirect;
+        let (accent, badge, mut hint) = Self::styling_for_peer(&pkt.device_type, trust, &ip_addr);
+        if transport == TransportKind::UsbDirect {
+            let is_trusted = matches!(
+                trust,
+                TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession
+            );
+            hint = if is_trusted {
+                "已信任 · USB 有线直连".to_string()
+            } else {
+                "USB 有线直连".to_string()
+            };
+        } else if is_pinned {
+            let is_trusted = matches!(
+                trust,
+                TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession
+            );
+            hint = if is_trusted {
+                format!("已信任 · 反向直连 {ip_addr}:{}", pkt.tcp_port)
+            } else {
+                format!("反向直连 · {ip_addr}:{} · 需核对码", pkt.tcp_port)
+            };
+        }
+
+        let remark = self
+            .store
+            .get_peer_remarks()
+            .get(&pkt.peer_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let err_msg = self
+            .peer_errors
+            .get(&pkt.peer_id)
+            .map(|e| e.value().clone())
+            .or_else(|| {
+                if trust == TrustLevel::Revoked {
+                    Some("已吊销信任".to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
 
         let dev = PeerDevice {
             peer_id: pkt.peer_id.clone(),
             display_name: pkt.display_name,
             device_type: pkt.device_type,
             fingerprint: pkt.fingerprint,
-            transport: TransportKind::LanQuic,
+            transport,
             trust_level: trust,
             network_hint: hint,
             online: true,
@@ -429,35 +523,30 @@ impl WhooshCoreNode {
             http_port: pkt.http_port,
             accent_hex: accent,
             badge_hex: badge,
+            remark,
+            error_message: err_msg,
         };
+        if auto_trust_permanent && trust == TrustLevel::TrustedPermanent {
+            let _ = self.store.upsert_trusted_peer(&dev);
+        }
         self.live_peers.insert(
             pkt.peer_id,
             LiveDiscoveredPeer {
                 device: dev,
                 last_seen: Instant::now(),
+                pinned: is_pinned,
             },
         );
     }
 
     fn styling_for_peer(device_type: &str, trust: TrustLevel, ip_addr: &str) -> (String, String, String) {
-        let is_mobile = device_type == "mobile";
-        let is_trusted = matches!(
-            trust,
-            TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession
-        );
-        let accent = if is_mobile {
-            "#F6BFD3".to_string()
-        } else if is_trusted {
-            "#C8D6FC".to_string()
+        let _ = device_type;
+        let (accent, badge) = if trust == TrustLevel::Revoked {
+            ("#FEE2E2".to_string(), "#EF4444".to_string())
+        } else if matches!(trust, TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession) {
+            ("#D0F0DC".to_string(), "#10B981".to_string())
         } else {
-            "#F5DE83".to_string()
-        };
-        let badge = if is_mobile {
-            "#EC6E9B".to_string()
-        } else if is_trusted {
-            "#638CEB".to_string()
-        } else {
-            "#F59E0B".to_string()
+            ("#DBEAFE".to_string(), "#3B82F6".to_string())
         };
         let hint = match trust {
             TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession => {
@@ -467,6 +556,46 @@ impl WhooshCoreNode {
             TrustLevel::Unverified => format!("LAN {ip_addr} · 需核对码"),
         };
         (accent, badge, hint)
+    }
+
+    pub fn set_peer_error(&self, peer_id: &str, msg: impl Into<String>) {
+        if !peer_id.is_empty() {
+            let text = msg.into();
+            self.peer_errors.insert(peer_id.to_string(), text.clone());
+            if let Some(mut entry) = self.live_peers.get_mut(peer_id) {
+                entry.device.error_message = text;
+                entry.device.accent_hex = "#FEE2E2".into();
+                entry.device.badge_hex = "#EF4444".into();
+            }
+        }
+    }
+
+    pub fn clear_peer_error(&self, peer_id: &str) {
+        self.peer_errors.remove(peer_id);
+        if let Some(mut entry) = self.live_peers.get_mut(peer_id) {
+            entry.device.error_message.clear();
+            let (accent, badge, _) = Self::styling_for_peer(
+                &entry.device.device_type,
+                entry.device.trust_level,
+                &entry.device.ip_addr,
+            );
+            entry.device.accent_hex = accent;
+            entry.device.badge_hex = badge;
+        }
+    }
+
+    pub fn push_system_alert(&self, msg: impl Into<String>) {
+        let seq = self.next_alert_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.system_alerts.lock().unwrap();
+        guard.push((seq, msg.into()));
+        if guard.len() > 20 {
+            let drain = guard.len() - 20;
+            guard.drain(0..drain);
+        }
+    }
+
+    pub fn list_system_alerts(&self) -> Vec<(u64, String)> {
+        self.system_alerts.lock().unwrap().clone()
     }
 
     fn mark_peer_trusted_internal(
@@ -489,6 +618,12 @@ impl WhooshCoreNode {
             return;
         }
         if trust_level == TrustLevel::TrustedPermanent {
+            let remark = self
+                .store
+                .get_peer_remarks()
+                .get(peer_id)
+                .cloned()
+                .unwrap_or_default();
             let peer = PeerDevice {
                 peer_id: peer_id.to_string(),
                 display_name: fallback_name.to_string(),
@@ -501,25 +636,53 @@ impl WhooshCoreNode {
                 ip_addr: String::new(),
                 tcp_port: 0,
                 http_port: 0,
-                accent_hex: "#C8D6FC".into(),
-                badge_hex: "#638CEB".into(),
+                accent_hex: "#D0F0DC".into(),
+                badge_hex: "#10B981".into(),
+                remark,
+                error_message: String::new(),
             };
             let _ = self.store.upsert_trusted_peer(&peer);
         }
     }
 
     pub fn list_online_peers(&self) -> Vec<PeerDevice> {
+        let remarks = self.store.get_peer_remarks();
         self.live_peers
             .iter()
             .map(|e| {
                 let mut dev = e.value().device.clone();
                 if let Ok(Some(tl)) = self.store.get_peer_trust(&dev.peer_id) {
                     dev.trust_level = tl;
-                    let (accent, badge, hint) =
-                        Self::styling_for_peer(&dev.device_type, tl, &dev.ip_addr);
-                    dev.accent_hex = accent;
-                    dev.badge_hex = badge;
-                    dev.network_hint = hint;
+                    if dev.transport == TransportKind::UsbDirect {
+                        dev.network_hint = if matches!(
+                            tl,
+                            TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession
+                        ) {
+                            "已信任 · USB 有线直连".into()
+                        } else {
+                            "USB 有线直连 · 需核对码".into()
+                        };
+                    } else {
+                        let (accent, badge, hint) =
+                            Self::styling_for_peer(&dev.device_type, tl, &dev.ip_addr);
+                        dev.accent_hex = accent;
+                        dev.badge_hex = badge;
+                        dev.network_hint = hint;
+                    }
+                }
+                if let Some(r) = remarks.get(&dev.peer_id) {
+                    dev.remark = r.clone();
+                }
+                if let Some(err) = self.peer_errors.get(&dev.peer_id) {
+                    dev.error_message = err.value().clone();
+                    dev.accent_hex = "#FEE2E2".into();
+                    dev.badge_hex = "#EF4444".into();
+                } else if dev.trust_level == TrustLevel::Revoked {
+                    dev.error_message = "已吊销信任".into();
+                    dev.accent_hex = "#FEE2E2".into();
+                    dev.badge_hex = "#EF4444".into();
+                } else {
+                    dev.error_message.clear();
                 }
                 dev
             })
@@ -605,6 +768,9 @@ impl WhooshCoreNode {
                     session_nonce: nonce,
                     files: vec![],
                     cipher_suite: None,
+                    sender_tcp_port: self.tcp_port,
+                    sender_device_type: Some("desktop".into()),
+                    chat_attachment: false,
                 };
                 tokio::spawn(async move {
                     let ok = match TcpStream::connect(target_addr).await {
@@ -685,10 +851,10 @@ impl WhooshCoreNode {
         }
     }
 
-    async fn handle_incoming_stream(
-        &self,
+    pub async fn handle_incoming_stream(
+        self: &Arc<Self>,
         stream: TcpStream,
-        _addr: SocketAddr,
+        addr: SocketAddr,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
@@ -697,7 +863,29 @@ impl WhooshCoreNode {
         if line.trim().is_empty() {
             return Ok(());
         }
-        let offer: TransferOfferHeader = serde_json::from_str(&line)?;
+        let val: serde_json::Value = serde_json::from_str(&line)?;
+        if let Some(kind) = val.get("packet_kind").and_then(|v| v.as_str()) {
+            if kind == "whoosh_probe_ping" {
+                let own_id = self.store.get_identity().ok();
+                let pong = serde_json::json!({
+                    "packet_kind": "whoosh_probe_pong",
+                    "peer_id": own_id.as_ref().map(|i| i.peer_id.as_str()).unwrap_or(""),
+                    "tcp_port": self.tcp_port,
+                });
+                let mut pong_line = serde_json::to_vec(&pong).unwrap_or_default();
+                pong_line.push(b'\n');
+                let _ = write_half.write_all(&pong_line).await;
+                let _ = write_half.flush().await;
+                return Ok(());
+            }
+            if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack") {
+                self.handle_incoming_chat_packet(val, addr.ip().to_string());
+                let _ = write_half.write_all(b"{\"ok\":true}\n").await;
+                let _ = write_half.flush().await;
+                return Ok(());
+            }
+        }
+        let offer: TransferOfferHeader = serde_json::from_value(val)?;
         let own_id = self.store.get_identity().map_err(|e| e.as_str().to_string())?;
         let pin = derive_tofu_pin(
             offer.session_nonce.as_bytes(),
@@ -716,7 +904,14 @@ impl WhooshCoreNode {
             .ok()
             .flatten()
             .unwrap_or(TrustLevel::Unverified);
-        let is_trusted = session_trusted
+        let usb_connected = self.usb_tx_channels.contains_key(&offer.sender_peer_id)
+            || self
+                .live_peers
+                .get(&offer.sender_peer_id)
+                .map(|e| e.device.transport == TransportKind::UsbDirect)
+                .unwrap_or(false);
+        let is_trusted = usb_connected
+            || session_trusted
             || matches!(
                 store_trust,
                 TrustLevel::TrustedPermanent | TrustLevel::VerifiedSession
@@ -739,6 +934,7 @@ impl WhooshCoreNode {
                     created_at_ms: now_millis(),
                     pair_only: true,
                     already_trusted: is_trusted,
+                    files: vec![],
                 };
                 self.pending_offers.insert(
                     offer.offer_id.clone(),
@@ -748,7 +944,28 @@ impl WhooshCoreNode {
                     },
                 );
                 match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                    Ok(Ok((ok, _trust))) => ok,
+                    Ok(Ok((ok, _trust))) => {
+                        if ok && offer.sender_tcp_port > 0 {
+                            self.record_direct_peer(
+                                LanBeaconPacket {
+                                    proto: "whoosh-lan-v1".into(),
+                                    peer_id: offer.sender_peer_id.clone(),
+                                    display_name: offer.sender_name.clone(),
+                                    device_type: offer
+                                        .sender_device_type
+                                        .clone()
+                                        .unwrap_or_else(|| "mobile".into()),
+                                    fingerprint: offer.sender_fingerprint.clone(),
+                                    tcp_port: offer.sender_tcp_port,
+                                    http_port: 0,
+                                    dnd_enabled: false,
+                                    sent_at_ms: now_millis(),
+                                },
+                                addr.ip().to_string(),
+                            );
+                        }
+                        ok
+                    }
                     _ => {
                         self.pending_offers.remove(&offer.offer_id);
                         false
@@ -774,6 +991,52 @@ impl WhooshCoreNode {
         let Some(first_file) = offer.files.first().cloned() else {
             return Ok(());
         };
+
+        let local_enc = prefs.encrypt_file_transfer;
+        let offer_cipher = offer.cipher_suite.as_deref();
+        if offer_cipher == Some(CIPHER_CHACHA20_POLY1305) && !local_enc {
+            self.set_peer_error(&offer.sender_peer_id, "加密设置不一致");
+            self.push_system_alert(format!(
+                "已拦截来自 {} 的加密文件请求：本机未开启「文件发送加密」，请在设置中开启后重试",
+                offer.sender_name
+            ));
+            let decision = TransferDecisionPacket {
+                offer_id: offer.offer_id.clone(),
+                accepted: false,
+                reason: Some("encryption_mismatch_sender_on_receiver_off".into()),
+                pin_code: Some(pin.join("")),
+                resume_offsets: vec![],
+                cipher_suite: None,
+                receiver_fingerprint: None,
+            };
+            let mut decision_line = serde_json::to_vec(&decision)?;
+            decision_line.push(b'\n');
+            write_half.write_all(&decision_line).await?;
+            write_half.flush().await?;
+            return Ok(());
+        }
+        if offer_cipher == Some(CIPHER_NONE) && local_enc {
+            self.set_peer_error(&offer.sender_peer_id, "加密设置不一致");
+            self.push_system_alert(format!(
+                "已拦截来自 {} 的未加密文件请求：本机要求「文件发送加密」，请双方统一加密设置后重试",
+                offer.sender_name
+            ));
+            let decision = TransferDecisionPacket {
+                offer_id: offer.offer_id.clone(),
+                accepted: false,
+                reason: Some("encryption_mismatch_sender_off_receiver_on".into()),
+                pin_code: Some(pin.join("")),
+                resume_offsets: vec![],
+                cipher_suite: None,
+                receiver_fingerprint: None,
+            };
+            let mut decision_line = serde_json::to_vec(&decision)?;
+            decision_line.push(b'\n');
+            write_half.write_all(&decision_line).await?;
+            write_half.flush().await?;
+            return Ok(());
+        }
+
         let total_bytes: u64 = offer.files.iter().map(|f| f.size_bytes).sum();
         let files_summary = if offer.files.len() == 1 {
             format!("{} ({} B)", first_file.file_name, first_file.size_bytes)
@@ -781,8 +1044,8 @@ impl WhooshCoreNode {
             format!("{} 等 {} 项文件", first_file.file_name, offer.files.len())
         };
 
-        let need_prompt =
-            !is_trusted || self.require_accept_for_trusted.load(Ordering::Relaxed);
+        let need_prompt = !(offer.chat_attachment && is_trusted)
+            && (!is_trusted || self.require_accept_for_trusted.load(Ordering::Relaxed));
         let accepted = if prefs.dnd_enabled && !is_trusted {
             false
         } else if !need_prompt {
@@ -800,6 +1063,7 @@ impl WhooshCoreNode {
                 created_at_ms: now_millis(),
                 pair_only: false,
                 already_trusted: is_trusted,
+                files: offer.files.clone(),
             };
             self.pending_offers.insert(
                 offer.offer_id.clone(),
@@ -833,6 +1097,7 @@ impl WhooshCoreNode {
             write_half.flush().await?;
             return Ok(());
         }
+        self.clear_peer_error(&offer.sender_peer_id);
 
         struct IncomingItemState {
             meta: TransferOfferFileItem,
@@ -1175,11 +1440,34 @@ impl WhooshCoreNode {
         bytes: &[u8],
     ) -> Result<TransferRecord, WhooshErrorCode> {
         let mut list = self
-            .send_batch_bytes_to_addr(
+            .send_batch_bytes_with_offer_id_ext(
                 target_addr,
                 target_peer_id,
                 target_peer_name,
+                format!("tx_{}", Uuid::new_v4().simple()),
                 vec![(file_name.to_string(), bytes.to_vec())],
+                false,
+            )
+            .await?;
+        list.pop().ok_or(WhooshErrorCode::Dsk500IoFailure)
+    }
+
+    pub async fn send_chat_attachment_to_addr(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<TransferRecord, WhooshErrorCode> {
+        let mut list = self
+            .send_batch_bytes_with_offer_id_ext(
+                target_addr,
+                target_peer_id,
+                target_peer_name,
+                format!("tx_{}", Uuid::new_v4().simple()),
+                vec![(file_name.to_string(), bytes.to_vec())],
+                true,
             )
             .await?;
         list.pop().ok_or(WhooshErrorCode::Dsk500IoFailure)
@@ -1193,12 +1481,13 @@ impl WhooshCoreNode {
         files: Vec<(String, Vec<u8>)>,
     ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
         let offer_id = format!("tx_{}", Uuid::new_v4().simple());
-        self.send_batch_bytes_with_offer_id(
+        self.send_batch_bytes_with_offer_id_ext(
             target_addr,
             target_peer_id,
             target_peer_name,
             offer_id,
             files,
+            false,
         )
         .await
     }
@@ -1210,6 +1499,26 @@ impl WhooshCoreNode {
         target_peer_name: &str,
         offer_id: String,
         files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        self.send_batch_bytes_with_offer_id_ext(
+            target_addr,
+            target_peer_id,
+            target_peer_name,
+            offer_id,
+            files,
+            false,
+        )
+        .await
+    }
+
+    pub async fn send_batch_bytes_with_offer_id_ext(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        offer_id: String,
+        files: Vec<(String, Vec<u8>)>,
+        chat_attachment: bool,
     ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
         if files.is_empty() {
             return Ok(Vec::new());
@@ -1237,12 +1546,23 @@ impl WhooshCoreNode {
             sender_fingerprint: identity.fingerprint.clone(),
             session_nonce: Uuid::new_v4().simple().to_string(),
             files: items,
-            cipher_suite: Some(CIPHER_CHACHA20_POLY1305.into()),
+            cipher_suite: Some(if prefs.encrypt_file_transfer {
+                CIPHER_CHACHA20_POLY1305.into()
+            } else {
+                CIPHER_NONE.into()
+            }),
+            sender_tcp_port: self.tcp_port,
+            sender_device_type: Some("desktop".into()),
+            chat_attachment,
         };
 
-        let stream = TcpStream::connect(target_addr)
-            .await
-            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        let stream = match TcpStream::connect(target_addr).await {
+            Ok(s) => s,
+            Err(_) => {
+                self.set_peer_error(target_peer_id, "连接异常");
+                return Err(WhooshErrorCode::Trn408IceTimeout);
+            }
+        };
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
@@ -1265,6 +1585,23 @@ impl WhooshCoreNode {
         let decision: TransferDecisionPacket =
             serde_json::from_str(&dec_line).map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
         if !decision.accepted {
+            if let Some(reason) = decision.reason.as_deref() {
+                if reason.starts_with("encryption_mismatch") {
+                    self.set_peer_error(target_peer_id, "加密设置不一致");
+                    self.push_system_alert(if reason == "encryption_mismatch_sender_on_receiver_off" {
+                        format!(
+                            "发送失败：本机已开启「文件发送加密」，但接收方（{}）未开启加密，请双方统一设置",
+                            target_peer_name
+                        )
+                    } else {
+                        format!(
+                            "发送失败：本机未开启「文件发送加密」，但接收方（{}）要求加密传输，请在设置中开启加密",
+                            target_peer_name
+                        )
+                    });
+                    return Err(WhooshErrorCode::Sec409EncryptionMismatch);
+                }
+            }
             let mut rejected = Vec::new();
             let multi = files.len() > 1;
             for (idx, ((fname, data), digest_hex)) in files.iter().zip(digests.iter()).enumerate() {
@@ -1361,6 +1698,9 @@ impl WhooshCoreNode {
         self.update_peak_speed(speed_mbps);
 
         let verified = complete.as_ref().map(|c| c.verified).unwrap_or(true);
+        if verified {
+            self.clear_peer_error(target_peer_id);
+        }
         let multi = files.len() > 1;
         let mut out = Vec::with_capacity(files.len());
         for (idx, ((fname, data), digest_hex)) in files.iter().zip(digests.iter()).enumerate() {

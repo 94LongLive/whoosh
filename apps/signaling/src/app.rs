@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,22 +12,28 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 use whoosh_core::{
     format_speed_label, generate_room_id, is_valid_room_id, now_millis, resolve_non_colliding_path,
     TransferRecord, WhooshCoreNode,
 };
-use whoosh_hwlink::{open_adb_forward_tunnel, probe_physical_links, validate_usb_tunnel_activation};
+use whoosh_hwlink::{
+    close_adb_forward_tunnel, close_adb_reverse_tunnel, list_usbmuxd_usb_devices,
+    open_adb_forward_tunnel, open_adb_reverse_tunnel, probe_physical_links,
+    validate_usb_tunnel_activation,
+};
 use whoosh_kvm::{probe_local_kvm_layout, validate_kvm_layout, KvmLayoutConfig, ScreenRect};
 use whoosh_protocol::{
-    ApiResponse, LanBeaconPacket, TransferStatus, TrustLevel, WhooshErrorCode, WsSignalingPacket,
+    decrypt_signal_payload, encrypt_signal_payload, ApiResponse, LanBeaconPacket,
+    TransferStatus, TrustLevel, WhooshErrorCode, WsSignalingPacket, LAN_TRANSFER_PORT,
     MAX_SIGNAL_FRAME_BYTES, ROOM_TTL_SECS,
 };
 
@@ -47,6 +53,11 @@ pub struct AppState {
     pub create_rate_limits: DashMap<String, VecDeque<Instant>>,
     pub web_net_config: DashMap<String, Value>,
     pub hw_usb_active: DashMap<String, bool>,
+    pub usb_watcher_running: AtomicBool,
+    pub usb_bridge_proxies: DashMap<String, String>,
+    pub usb_task_aborts: DashMap<String, Vec<tokio::task::AbortHandle>>,
+    pub usb_peer_by_key: DashMap<String, String>,
+    pub cached_public_ip: tokio::sync::Mutex<Option<(std::net::Ipv4Addr, String, Instant)>>,
 }
 
 impl AppState {
@@ -77,6 +88,11 @@ impl AppState {
             create_rate_limits: DashMap::new(),
             web_net_config,
             hw_usb_active,
+            usb_watcher_running: AtomicBool::new(false),
+            usb_bridge_proxies: DashMap::new(),
+            usb_task_aborts: DashMap::new(),
+            usb_peer_by_key: DashMap::new(),
+            cached_public_ip: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -139,6 +155,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/ipc/history.list", get(mobile_history_handler))
         .route("/ipc/history.clear", post(clear_history_handler))
+        .route("/ipc/history.delete", post(delete_history_handler))
+        .route("/ipc/cmd_delete_history", post(delete_history_handler))
         .route("/ipc/hw.list_links", get(hw_list_links_handler))
         .route("/ipc/hw.open_usb_tunnel", post(hw_open_usb_handler))
         .route("/ipc/kvm.list", get(kvm_get_handler))
@@ -146,8 +164,21 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/ipc/cmd_scan_or_join_room", post(scan_or_join_handler))
         .route("/ipc/cmd_update_desktop_prefs", post(update_prefs_handler))
         .route("/ipc/trust.revoke_peer", post(revoke_peer_handler))
+        .route("/ipc/trust.set_remark", post(set_remark_handler))
         .route("/ipc/trust.request_pair", post(request_pair_handler))
         .route("/ipc/trust.confirm_local_pair", post(confirm_local_pair_handler))
+        .route("/ipc/chat.state", get(chat_state_handler))
+        .route("/ipc/chat.update_profile", post(chat_update_profile_handler))
+        .route("/ipc/chat.create_direct", post(chat_create_direct_handler))
+        .route("/ipc/chat.create_group", post(chat_create_group_handler))
+        .route("/ipc/chat.send", post(chat_send_handler))
+        .route(
+            "/ipc/chat.send_file",
+            post(chat_send_file_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/ipc/chat.reveal_burn", post(chat_reveal_burn_handler))
+        .route("/ipc/chat.mark_read", post(chat_mark_read_handler))
+        .route("/ipc/chat.delete_conversation", post(chat_delete_conversation_handler))
         .route(
             "/ipc/cmd_respond_incoming_offer",
             post(respond_offer_handler),
@@ -166,6 +197,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(webrtc_save_received_handler).layer(DefaultBodyLimit::disable()),
         )
         .route("/ipc/native.reveal_path", post(native_reveal_path_handler))
+        .route("/ipc/native.open_path", post(native_open_path_handler))
         .route(
             "/ipc/mobile/floating_island.configure",
             post(floating_island_handler),
@@ -187,6 +219,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             put(web_net_config_handler).post(web_net_config_handler),
         )
         .route("/network/addresses", get(network_addresses_handler))
+        .route("/network/public_ip", get(network_public_ip_handler))
+        .route("/network/qr_bundle", post(network_qr_bundle_handler))
         .route("/__whoosh_stream/status", get(stream_status_handler));
 
     Router::new()
@@ -216,6 +250,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
         "status": "ok",
         "service": "whoosh-signaling",
         "peer_id": identity.as_ref().map(|i| i.peer_id.clone()),
+        "fingerprint": identity.as_ref().map(|i| i.fingerprint.clone()),
         "device_name": prefs.as_ref().map(|p| p.device_name.clone()),
         "tcp_port": state.core.tcp_port,
         "http_port": state.core.http_port,
@@ -428,6 +463,7 @@ async fn pending_offers_handler(State(state): State<Arc<AppState>>) -> Response 
 
 async fn list_peers_handler(State(state): State<Arc<AppState>>) -> Response {
     let online = state.core.list_online_peers();
+    let trusted_peers = state.core.store.list_trusted_peers().unwrap_or_default();
     let pending = state.core.list_pending_offers();
     let outgoing_pairs = state.core.list_outgoing_pairs();
     let prefs = state.core.store.get_prefs().ok();
@@ -456,9 +492,12 @@ async fn list_peers_handler(State(state): State<Arc<AppState>>) -> Response {
         "self_identity": identity,
         "self_tcp_port": state.core.tcp_port,
         "peers": online,
+        "trusted_peers": trusted_peers,
         "pending_tofu": pending.first().cloned(),
         "pending_offers": pending,
         "outgoing_pairs": outgoing_pairs,
+        "encrypt_file_transfer": prefs.as_ref().map(|p| p.encrypt_file_transfer).unwrap_or(true),
+        "system_alerts": state.core.list_system_alerts(),
         "active_skin_label": skin,
         "greeting_title": "Hey, Whoosh",
         "local_network_badge": format!("本机：{dev_name} · UDP:45888 / TCP:{}", state.core.tcp_port),
@@ -505,10 +544,13 @@ async fn desk_transfer_history_handler(State(state): State<Arc<AppState>>) -> Re
         .or_else(|| state.core.active_transfer.iter().next().map(|e| e.value().clone()))
         .or_else(|| transfers.first().cloned());
 
+    let prefs = state.core.store.get_prefs().ok();
     Json(ApiResponse::ok(json!({
         "items": transfers,
         "transfers": transfers,
         "active_receive": active_rx,
+        "encrypt_file_transfer": prefs.map(|p| p.encrypt_file_transfer).unwrap_or(true),
+        "system_alerts": state.core.list_system_alerts(),
         "desk_live_speed": active
             .as_ref()
             .map(|t| t.speed_label.clone())
@@ -564,6 +606,36 @@ async fn clear_history_handler(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+async fn delete_history_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let mut ids: Vec<String> = body
+        .get("transfer_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(single) = body.get("transfer_id").and_then(|v| v.as_str()) {
+        if !single.is_empty() && !ids.iter().any(|x| x == single) {
+            ids.push(single.to_string());
+        }
+    }
+    let delete_local_files = body
+        .get("delete_local_files")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match state.core.store.delete_transfers(&ids, delete_local_files) {
+        Ok(deleted) => Json(ApiResponse::ok(json!({
+            "deleted": deleted,
+            "items": state.core.store.list_transfers().unwrap_or_default(),
+        })))
+        .into_response(),
+        Err(e) => api_error(e, "删除传输记录失败"),
+    }
+}
+
 async fn hw_list_links_handler(State(state): State<Arc<AppState>>) -> Response {
     let usb_active = state.hw_usb_active.get("usb").map(|v| *v).unwrap_or(false);
     let ble_enabled = state.hw_usb_active.get("ble").map(|v| *v).unwrap_or(true);
@@ -581,6 +653,366 @@ async fn hw_list_links_handler(State(state): State<Arc<AppState>>) -> Response {
         "active_skin_label": skin
     })))
     .into_response()
+}
+
+async fn handshake_control_stream<R, W>(
+    state: Arc<AppState>,
+    device_key: String,
+    read_half: R,
+    mut write_half: W,
+    pull_target: SocketAddr,
+    transport_kind: &str,
+) -> Option<String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(own_id) = state.core.store.get_identity() else {
+        return None;
+    };
+    let own_name = state
+        .core
+        .store
+        .get_prefs()
+        .map(|p| p.device_name)
+        .unwrap_or_else(|_| "Whoosh Desktop".into());
+    let web_port = std::env::var("WHOOSH_WEB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(5179);
+    let (default_lan_ip, _) = detect_network_candidates(web_port);
+
+    let hello = json!({
+        "packet_kind": "usb_hello",
+        "transport": transport_kind,
+        "peer_id": own_id.peer_id,
+        "display_name": own_name,
+        "device_type": "desktop",
+        "fingerprint": own_id.fingerprint,
+        "tcp_port": state.core.tcp_port,
+        "http_port": state.core.http_port,
+        "lan_ip": default_lan_ip,
+    });
+    let mut hello_line = serde_json::to_string(&hello).ok()?;
+    hello_line.push('\n');
+    if write_half.write_all(hello_line.as_bytes()).await.is_err()
+        || write_half.flush().await.is_err()
+    {
+        return None;
+    }
+
+    let mut reader = BufReader::new(read_half);
+    let mut ack_line = String::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut ack_line)).await;
+    if !matches!(read_res, Ok(Ok(n)) if n > 0) {
+        return None;
+    }
+    let ack: Value = serde_json::from_str(&ack_line).ok()?;
+    let peer_id = ack.get("peer_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if peer_id.is_empty() || peer_id == own_id.peer_id {
+        return None;
+    }
+    let display_name = ack
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Whoosh Mobile")
+        .to_string();
+    let fingerprint = ack
+        .get("fingerprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("sha256:mobile")
+        .to_string();
+    let device_type = ack
+        .get("device_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mobile")
+        .to_string();
+
+    let beacon_pkt = LanBeaconPacket {
+        proto: "whoosh-lan-v1".into(),
+        peer_id: peer_id.clone(),
+        display_name,
+        device_type,
+        fingerprint,
+        tcp_port: pull_target.port(),
+        http_port: 0,
+        dnd_enabled: false,
+        sent_at_ms: now_millis(),
+    };
+    if transport_kind == "usb_direct" {
+        state.core.record_usb_peer(beacon_pkt, "127.0.0.1".to_string());
+        state
+            .usb_peer_by_key
+            .insert(device_key.clone(), peer_id.clone());
+    } else {
+        state
+            .core
+            .record_direct_peer(beacon_pkt, pull_target.ip().to_string());
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    state.core.usb_tx_channels.insert(peer_id.clone(), tx);
+
+    let state_w = state.clone();
+    let pid_w = peer_id.clone();
+    let dk_w = device_key.clone();
+    let h_w = tokio::spawn(async move {
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(5));
+        ping_interval.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = rx.recv() => {
+                    let Some(msg) = maybe_msg else { break; };
+                    if write_half.write_all(msg.as_bytes()).await.is_err()
+                        || write_half.flush().await.is_err()
+                    {
+                        break;
+                    }
+                    if msg.contains("\"usb_bye\"") {
+                        let _ = write_half.shutdown().await;
+                        break;
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if write_half.write_all(b"{\"packet_kind\":\"usb_ping\"}\n").await.is_err()
+                        || write_half.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        state_w.core.usb_tx_channels.remove(&pid_w);
+        state_w.usb_bridge_proxies.remove(&dk_w);
+        if state_w
+            .core
+            .live_peers
+            .get(&pid_w)
+            .map(|e| e.device.transport == whoosh_protocol::TransportKind::UsbDirect)
+            .unwrap_or(false)
+        {
+            state_w.core.live_peers.remove(&pid_w);
+        }
+    })
+    .abort_handle();
+
+    let state_r = state.clone();
+    let pid_r = peer_id.clone();
+    let dk_r = device_key.clone();
+    let peer_ip_str = pull_target.ip().to_string();
+    let h_r = tokio::spawn(async move {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                        let kind = val.get("packet_kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack") {
+                            state_r
+                                .core
+                                .handle_incoming_chat_packet(val, peer_ip_str.clone());
+                        } else if kind == "usb_pull_request" {
+                            let pull_id = val
+                                .get("pull_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !pull_id.is_empty() {
+                                let state_p = state_r.clone();
+                                tokio::spawn(async move {
+                                    let Ok(Ok(mut stream)) = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        tokio::net::TcpStream::connect(pull_target),
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
+                                    let ready_line = format!(
+                                        "{{\"packet_kind\":\"usb_pull_ready\",\"pull_id\":\"{pull_id}\"}}\n"
+                                    );
+                                    if stream.write_all(ready_line.as_bytes()).await.is_err()
+                                        || stream.flush().await.is_err()
+                                    {
+                                        return;
+                                    }
+                                    let _ = state_p
+                                        .core
+                                        .handle_incoming_stream(stream, pull_target)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state_r.core.usb_tx_channels.remove(&pid_r);
+        state_r.usb_bridge_proxies.remove(&dk_r);
+        if state_r
+            .core
+            .live_peers
+            .get(&pid_r)
+            .map(|e| e.device.transport == whoosh_protocol::TransportKind::UsbDirect)
+            .unwrap_or(false)
+        {
+            state_r.core.live_peers.remove(&pid_r);
+        }
+        if let Some((_, handles)) = state_r.usb_task_aborts.remove(&dk_r) {
+            for h in handles {
+                h.abort();
+            }
+        }
+    })
+    .abort_handle();
+
+    state
+        .usb_task_aborts
+        .entry(device_key)
+        .or_default()
+        .extend([h_w, h_r]);
+
+    Some(peer_id)
+}
+
+#[cfg(unix)]
+async fn bridge_ios_usbmux_device(state: Arc<AppState>, device_id: u32, serial: String) -> Option<String> {
+    let dev_key = format!("ios:{device_id}:{serial}");
+    if state.usb_bridge_proxies.contains_key(&dev_key) {
+        return None;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let proxy_port = listener.local_addr().ok()?.port();
+
+    // Verify we can reach Whoosh mobile's port 45889 over USB first via native UnixStream
+    let ctrl_unix = tokio::task::spawn_blocking(move || {
+        whoosh_hwlink::connect_usbmuxd_tcp(device_id, LAN_TRANSFER_PORT)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let _ = ctrl_unix.set_nonblocking(true);
+    let ctrl_stream = tokio::net::UnixStream::from_std(ctrl_unix).ok()?;
+    let (read_half, write_half) = tokio::io::split(ctrl_stream);
+
+    state.usb_bridge_proxies.insert(dev_key.clone(), "active".into());
+    let state_accept = state.clone();
+    let dk_accept = dev_key.clone();
+    let h_accept = tokio::spawn(async move {
+        while state_accept.hw_usb_active.get("usb").map(|v| *v).unwrap_or(false)
+            && state_accept.usb_bridge_proxies.contains_key(&dk_accept)
+        {
+            match tokio::time::timeout(Duration::from_secs(2), listener.accept()).await {
+                Ok(Ok((mut client_stream, _))) => {
+                    tokio::spawn(async move {
+                        let Ok(Ok(u_stream)) = tokio::task::spawn_blocking(move || {
+                            whoosh_hwlink::connect_usbmuxd_tcp(device_id, LAN_TRANSFER_PORT)
+                        })
+                        .await
+                        else {
+                            return;
+                        };
+                        let _ = u_stream.set_nonblocking(true);
+                        if let Ok(mut target_stream) = tokio::net::UnixStream::from_std(u_stream) {
+                            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut target_stream).await;
+                        }
+                    });
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+    })
+    .abort_handle();
+    state
+        .usb_task_aborts
+        .entry(dev_key.clone())
+        .or_default()
+        .push(h_accept);
+
+    let pull_target = SocketAddr::from(([127, 0, 0, 1], proxy_port));
+    let peer_id = handshake_control_stream(
+        state.clone(),
+        dev_key.clone(),
+        read_half,
+        write_half,
+        pull_target,
+        "usb_direct",
+    )
+    .await;
+    if peer_id.is_none() {
+        state.usb_bridge_proxies.remove(&dev_key);
+        if let Some((_, handles)) = state.usb_task_aborts.remove(&dev_key) {
+            for h in handles {
+                h.abort();
+            }
+        }
+    }
+    peer_id
+}
+
+async fn run_usb_bridge_pass(state: &Arc<AppState>) -> usize {
+    let mut newly_connected = 0usize;
+
+    #[cfg(unix)]
+    {
+        let ios_devs = tokio::task::spawn_blocking(list_usbmuxd_usb_devices)
+            .await
+            .unwrap_or_default();
+        for dev in ios_devs {
+            if bridge_ios_usbmux_device(state.clone(), dev.device_id, dev.serial_number)
+                .await
+                .is_some()
+            {
+                newly_connected += 1;
+            }
+        }
+    }
+
+    let report = probe_physical_links(true, true);
+    for link in report.links.iter().filter(|l| l.link_id.starts_with("adb-")) {
+        let serial = link.link_id.trim_start_matches("adb-").to_string();
+        let _ = open_adb_reverse_tunnel(&serial, state.core.http_port, state.core.http_port);
+        let _ = open_adb_reverse_tunnel(&serial, state.core.tcp_port, state.core.tcp_port);
+
+        let dev_key = format!("adb:{serial}");
+        if state.usb_bridge_proxies.contains_key(&dev_key) {
+            continue;
+        }
+        let local_port = 53318u16;
+        if open_adb_forward_tunnel(&serial, local_port, LAN_TRANSFER_PORT).is_ok() {
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::TcpStream::connect(("127.0.0.1", local_port)),
+            )
+            .await
+            {
+                state.usb_bridge_proxies.insert(dev_key.clone(), serial.clone());
+                let (r, w) = tokio::io::split(stream);
+                let pull_target = SocketAddr::from(([127, 0, 0, 1], local_port));
+                if handshake_control_stream(
+                    state.clone(),
+                    dev_key.clone(),
+                    r,
+                    w,
+                    pull_target,
+                    "usb_direct",
+                )
+                .await
+                .is_some()
+                {
+                    newly_connected += 1;
+                } else {
+                    state.usb_bridge_proxies.remove(&dev_key);
+                }
+            }
+        }
+    }
+
+    newly_connected
 }
 
 async fn hw_open_usb_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -602,21 +1034,77 @@ async fn hw_open_usb_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -
         }
     }
 
-    let mut adb_tunnel_established = false;
+    state.hw_usb_active.insert("usb".into(), enable_usb);
+
     if enable_usb {
-        if let Some(adb_link) = report.links.iter().find(|l| l.link_id.starts_with("adb-")) {
-            let serial = adb_link.link_id.trim_start_matches("adb-");
-            if open_adb_forward_tunnel(serial, 53318, state.core.tcp_port).is_ok() {
-                adb_tunnel_established = true;
+        run_usb_bridge_pass(&state).await;
+        if !state.usb_watcher_running.swap(true, Ordering::SeqCst) {
+            let st = state.clone();
+            tokio::spawn(async move {
+                while st.hw_usb_active.get("usb").map(|v| *v).unwrap_or(false) {
+                    run_usb_bridge_pass(&st).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                st.usb_watcher_running.store(false, Ordering::SeqCst);
+            });
+        }
+    } else {
+        // Notify physical USB peers over active USB channels before closing TCP proxies & streams
+        let mut usb_peer_ids: Vec<String> = state
+            .core
+            .live_peers
+            .iter()
+            .filter(|e| e.value().device.transport == whoosh_protocol::TransportKind::UsbDirect)
+            .map(|e| e.key().clone())
+            .collect();
+        for entry in state.usb_peer_by_key.iter() {
+            if (entry.key().starts_with("ios:") || entry.key().starts_with("adb:"))
+                && !usb_peer_ids.contains(entry.value())
+            {
+                usb_peer_ids.push(entry.value().clone());
             }
         }
+        for pid in &usb_peer_ids {
+            if let Some(entry) = state.core.usb_tx_channels.get(pid) {
+                let _ = entry.value().send("{\"packet_kind\":\"usb_bye\"}\n".to_string());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let usb_proxy_keys: Vec<String> = state
+            .usb_bridge_proxies
+            .iter()
+            .filter(|e| e.key().starts_with("ios:") || e.key().starts_with("adb:"))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in &usb_proxy_keys {
+            state.usb_peer_by_key.remove(k);
+            if let Some((_, serial)) = state.usb_bridge_proxies.remove(k) {
+                if k.starts_with("adb:") {
+                    let _ = close_adb_reverse_tunnel(&serial, state.core.http_port);
+                    let _ = close_adb_reverse_tunnel(&serial, state.core.tcp_port);
+                }
+            }
+            if let Some((_, handles)) = state.usb_task_aborts.remove(k) {
+                for h in handles {
+                    h.abort();
+                }
+            }
+        }
+        let _ = close_adb_forward_tunnel(53318);
+        for pid in usb_peer_ids {
+            state.core.usb_tx_channels.remove(&pid);
+            state.core.live_peers.remove(&pid);
+        }
     }
-    state.hw_usb_active.insert("usb".into(), enable_usb);
+
+    let usb_peer_count = state.core.usb_tx_channels.len();
+    let updated_report = probe_physical_links(enable_usb, ble_enabled);
 
     Json(ApiResponse::ok(json!({
         "usb_tunnel_active": enable_usb,
-        "adb_tunnel_established": adb_tunnel_established,
-        "links": report.links,
+        "usb_connected_peers": usb_peer_count,
+        "links": updated_report.links,
         "transport": "usb_direct"
     })))
     .into_response()
@@ -676,19 +1164,194 @@ async fn kvm_layout_handler(State(state): State<Arc<AppState>>, bytes: Bytes) ->
     .into_response()
 }
 
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QrEndpointBundle {
+    v: u8,
+    p: String,
+    n: String,
+    fp: String,
+    dt: String,
+    t: u16,
+    h: u16,
+    w: u16,
+    ips: Vec<String>,
+}
+
+fn generate_random_signal_key() -> String {
+    let mut raw = [0u8; 32];
+    raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+fn parse_query_kv(input: &str, out: &mut std::collections::HashMap<String, String>) {
+    for pair in input.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode_str(k), percent_decode_str(v));
+    }
+}
+
+fn parse_direct_peer_url(
+    raw: &str,
+) -> Option<(
+    String,
+    String,
+    u16,
+    std::collections::HashMap<String, String>,
+    String,
+)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let (before_hash, fragment) = without_scheme
+        .split_once('#')
+        .unwrap_or((without_scheme, ""));
+    let (authority_and_path, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
+    let authority = authority_and_path.split('/').next().unwrap_or("");
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let parsed_port = p.parse::<u16>().unwrap_or(0);
+        (h.to_string(), parsed_port)
+    } else {
+        (authority.to_string(), 0)
+    };
+    let mut params = std::collections::HashMap::new();
+    parse_query_kv(query, &mut params);
+    let mut frag_params = std::collections::HashMap::new();
+    parse_query_kv(fragment, &mut frag_params);
+    let secret_key = frag_params
+        .get("key")
+        .cloned()
+        .or_else(|| params.get("key").cloned())
+        .unwrap_or_default();
+    let room_id = params.get("r").cloned().unwrap_or_default();
+    Some((room_id, host, port, params, secret_key))
+}
+
+fn prioritize_candidate_ips(
+    ips: &[String],
+    local_lan: Option<std::net::Ipv4Addr>,
+) -> Vec<String> {
+    let mut scored: Vec<(u8, usize, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let local_octets = local_lan.map(|ip| ip.octets());
+    for (idx, raw) in ips.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let score = if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
+            if v4.is_loopback() {
+                3
+            } else if v4.is_private() {
+                if let Some(lo) = local_octets {
+                    let vo = v4.octets();
+                    if lo[0] == vo[0] && lo[1] == vo[1] && lo[2] == vo[2] {
+                        0
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                }
+            } else {
+                2
+            }
+        } else {
+            4
+        };
+        scored.push((score, idx, trimmed.to_string()));
+    }
+    scored.sort_by_key(|(s, idx, _)| (*s, *idx));
+    scored.into_iter().map(|(_, _, ip)| ip).collect()
+}
+
+async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
+    let Ok(target_addr) = format!("{host}:{http_port}").parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_millis(850),
+        tokio::net::TcpStream::connect(target_addr),
+    )
+    .await
+    else {
+        return false;
+    };
+    let req = format!("GET /v1/health HTTP/1.1\r\nHost: {host}:{http_port}\r\nConnection: close\r\n\r\n");
+    if tokio::time::timeout(Duration::from_millis(500), stream.write_all(req.as_bytes()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+    let _ = tokio::time::timeout(Duration::from_millis(850), async {
+        while raw.len() < 4096 {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    let text = String::from_utf8_lossy(&raw);
+    let Some((head, body)) = text.split_once("\r\n\r\n").or_else(|| text.split_once("\n\n")) else {
+        return false;
+    };
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200 ") && !status.ends_with(" 200") {
+        return false;
+    }
+    serde_json::from_str::<Value>(body.trim())
+        .map(|v| v.get("success").and_then(|s| s.as_bool()) == Some(true))
+        .unwrap_or(false)
+}
+
 async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     let body = parse_optional_json(&bytes);
     let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let room_id = if let Some(idx) = url.find("r=") {
-        let rest = &url[idx + 2..];
-        rest.split(['&', '#'])
-            .next()
-            .filter(|s| is_valid_room_id(s))
-            .map(|s| s.to_string())
-            .unwrap_or_else(generate_room_id)
-    } else {
-        generate_room_id()
-    };
+    let parsed_url = parse_direct_peer_url(url);
+
+    let room_id = parsed_url
+        .as_ref()
+        .map(|(r, _, _, _, _)| r.clone())
+        .filter(|s| is_valid_room_id(s))
+        .unwrap_or_else(generate_room_id);
 
     let (tx, _) = broadcast::channel(64);
     state.rooms.entry(room_id.clone()).or_insert(RoomSlot {
@@ -698,9 +1361,262 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
         relay_tx: tx,
     });
 
+    if let Some((_, _, _, ref params, ref secret_key)) = parsed_url {
+        if let Some(ep) = params.get("ep").filter(|s| !s.is_empty()) {
+            if secret_key.is_empty() {
+                return api_error(
+                    WhooshErrorCode::Sig400InvalidRoomFormat,
+                    "配对链接缺少解密密钥 (#key=)，无法解析地址列表",
+                );
+            }
+            let Ok(pt) = decrypt_signal_payload(secret_key, ep) else {
+                return api_error(
+                    WhooshErrorCode::Sig400InvalidRoomFormat,
+                    "无法解密配对链接，请确认链接完整或重新生成二维码",
+                );
+            };
+            let Ok(bundle) = serde_json::from_slice::<QrEndpointBundle>(&pt) else {
+                return api_error(
+                    WhooshErrorCode::Sig400InvalidRoomFormat,
+                    "加密配对数据格式无效",
+                );
+            };
+            if let Ok(self_id) = state.core.store.get_identity() {
+                if !bundle.p.is_empty() && bundle.p == self_id.peer_id {
+                    return api_error(
+                        WhooshErrorCode::Sig400InvalidRoomFormat,
+                        "不能接入本机生成的配对链接",
+                    );
+                }
+            }
+            let local_lan = probe_default_route_ipv4();
+            let ordered_ips = prioritize_candidate_ips(&bundle.ips, local_lan);
+            if ordered_ips.is_empty() {
+                return api_error(
+                    WhooshErrorCode::Sig400InvalidRoomFormat,
+                    "加密载荷中不包含任何可用网络地址",
+                );
+            }
+            let total_candidates = ordered_ips.len();
+            if bundle.t > 0 || bundle.h > 0 {
+                for (attempt_idx, ip) in ordered_ips.iter().enumerate() {
+                    let peer_id = if bundle.p.is_empty() {
+                        format!("peer_{ip}")
+                    } else {
+                        bundle.p.clone()
+                    };
+                    let display_name = if bundle.n.is_empty() {
+                        "whoosh! 对端设备".to_string()
+                    } else {
+                        bundle.n.clone()
+                    };
+                    let fingerprint = if bundle.fp.is_empty() {
+                        "sha256:direct".to_string()
+                    } else {
+                        bundle.fp.clone()
+                    };
+                    let device_type = if bundle.dt.is_empty() {
+                        "mobile".to_string()
+                    } else {
+                        bundle.dt.clone()
+                    };
+
+                    if bundle.t > 0 {
+                        let Ok(target_addr) = format!("{ip}:{}", bundle.t).parse::<SocketAddr>() else {
+                            continue;
+                        };
+                        let Ok(Ok(stream)) = tokio::time::timeout(
+                            Duration::from_millis(850),
+                            tokio::net::TcpStream::connect(target_addr),
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let rev_key = format!("revlan:{ip}:{}", bundle.t);
+                        let already_connected = state.usb_bridge_proxies.contains_key(&rev_key);
+                        if !already_connected {
+                            state.usb_bridge_proxies.insert(rev_key.clone(), ip.clone());
+                            let (r, w) = tokio::io::split(stream);
+                            let verified_peer = tokio::time::timeout(
+                                Duration::from_millis(1200),
+                                handshake_control_stream(
+                                    state.clone(),
+                                    rev_key.clone(),
+                                    r,
+                                    w,
+                                    target_addr,
+                                    "lan_quic",
+                                ),
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                            let Some(hs_peer_id) = verified_peer else {
+                                state.usb_bridge_proxies.remove(&rev_key);
+                                continue;
+                            };
+                            if !bundle.p.is_empty() && hs_peer_id != bundle.p {
+                                // Still record peer metadata below for bundle peer_id if needed
+                            }
+                        }
+
+                        state.core.record_direct_peer(
+                            LanBeaconPacket {
+                                proto: "whoosh-lan-v1".into(),
+                                peer_id: peer_id.clone(),
+                                display_name: display_name.clone(),
+                                device_type,
+                                fingerprint,
+                                tcp_port: bundle.t,
+                                http_port: bundle.h,
+                                dnd_enabled: false,
+                                sent_at_ms: now_millis(),
+                            },
+                            ip.clone(),
+                        );
+
+                        return Json(ApiResponse::ok(json!({
+                            "room_id": room_id,
+                            "connected": true,
+                            "encrypted": true,
+                            "probed_attempts": attempt_idx + 1,
+                            "total_candidates": total_candidates,
+                            "direct_peer": {
+                                "peer_id": peer_id,
+                                "display_name": display_name,
+                                "ip_addr": ip,
+                                "tcp_port": bundle.t,
+                            }
+                        })))
+                        .into_response();
+                    }
+
+                    if bundle.h > 0 && verify_http_health_endpoint(ip, bundle.h).await {
+                        state.core.record_direct_peer(
+                            LanBeaconPacket {
+                                proto: "whoosh-lan-v1".into(),
+                                peer_id: peer_id.clone(),
+                                display_name: display_name.clone(),
+                                device_type,
+                                fingerprint,
+                                tcp_port: bundle.t,
+                                http_port: bundle.h,
+                                dnd_enabled: false,
+                                sent_at_ms: now_millis(),
+                            },
+                            ip.clone(),
+                        );
+                        return Json(ApiResponse::ok(json!({
+                            "room_id": room_id,
+                            "connected": true,
+                            "encrypted": true,
+                            "probed_attempts": attempt_idx + 1,
+                            "total_candidates": total_candidates,
+                            "direct_peer": {
+                                "peer_id": peer_id,
+                                "display_name": display_name,
+                                "ip_addr": ip,
+                                "tcp_port": bundle.t,
+                            }
+                        })))
+                        .into_response();
+                    }
+                }
+            }
+
+            return api_error(
+                WhooshErrorCode::Trn408IceTimeout,
+                format!("已自动解密并逐个测试全部 {total_candidates} 个候选地址，均无法建立连接"),
+            );
+        }
+    }
+
+    let mut direct_peer_json: Value = Value::Null;
+    if let Some((_, host, url_port, params, _)) = parsed_url {
+        let peer_id = params.get("peer").cloned().unwrap_or_default();
+        let tcp_port = params
+            .get("tcp")
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(url_port);
+        if !peer_id.is_empty() && !host.is_empty() && tcp_port > 0 {
+            let display_name = params
+                .get("name")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("whoosh! ({host})"));
+            let fingerprint = params
+                .get("fp")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "sha256:direct".to_string());
+            let device_type = params
+                .get("dt")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "mobile".to_string());
+
+            state.core.record_direct_peer(
+                LanBeaconPacket {
+                    proto: "whoosh-lan-v1".into(),
+                    peer_id: peer_id.clone(),
+                    display_name: display_name.clone(),
+                    device_type,
+                    fingerprint,
+                    tcp_port,
+                    http_port: 0,
+                    dnd_enabled: false,
+                    sent_at_ms: now_millis(),
+                },
+                host.clone(),
+            );
+            direct_peer_json = json!({
+                "peer_id": peer_id,
+                "display_name": display_name,
+                "ip_addr": host,
+                "tcp_port": tcp_port,
+            });
+        }
+        if !host.is_empty() && tcp_port > 0 {
+            if let Ok(target_addr) = format!("{host}:{tcp_port}").parse::<SocketAddr>() {
+                let rev_key = format!("revlan:{host}:{tcp_port}");
+                if !state.usb_bridge_proxies.contains_key(&rev_key) {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let Ok(Ok(stream)) = tokio::time::timeout(
+                            Duration::from_millis(1200),
+                            tokio::net::TcpStream::connect(target_addr),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        st.usb_bridge_proxies.insert(rev_key.clone(), host);
+                        let (r, w) = tokio::io::split(stream);
+                        if handshake_control_stream(
+                            st.clone(),
+                            rev_key.clone(),
+                            r,
+                            w,
+                            target_addr,
+                            "lan_quic",
+                        )
+                        .await
+                        .is_none()
+                        {
+                            st.usb_bridge_proxies.remove(&rev_key);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     Json(ApiResponse::ok(json!({
         "room_id": room_id,
-        "connected": true
+        "connected": true,
+        "direct_peer": direct_peer_json
     })))
     .into_response()
 }
@@ -735,6 +1651,12 @@ async fn update_prefs_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
     if let Some(target) = body.get("default_target_device").and_then(|v| v.as_str()) {
         prefs.default_target_device = target.to_string();
     }
+    if let Some(enc) = body
+        .get("encrypt_file_transfer")
+        .and_then(|v| v.as_bool())
+    {
+        prefs.encrypt_file_transfer = enc;
+    }
 
     if let Err(e) = state.core.store.save_prefs(&prefs) {
         return api_error(e, "保存配置失败");
@@ -767,6 +1689,178 @@ async fn revoke_peer_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -
         "peers": peers
     })))
     .into_response()
+}
+
+async fn set_remark_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let peer_id = body.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
+    let remark = body.get("remark").and_then(|v| v.as_str()).unwrap_or("");
+    if peer_id.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少设备 ID");
+    }
+    match state.core.store.set_peer_remark(peer_id, remark) {
+        Ok(remarks) => Json(ApiResponse::ok(json!({
+            "peer_id": peer_id,
+            "remark": remark.trim(),
+            "remarks": remarks,
+            "peers": state.core.list_online_peers(),
+            "trusted_peers": state.core.store.list_trusted_peers().unwrap_or_default(),
+        })))
+        .into_response(),
+        Err(e) => api_error(e, "保存设备备注失败"),
+    }
+}
+
+async fn chat_state_handler(State(state): State<Arc<AppState>>) -> Response {
+    Json(ApiResponse::ok(state.core.get_chat_state())).into_response()
+}
+
+async fn chat_update_profile_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let mut profile = state.core.store.get_chat_profile();
+    if let Some(n) = body.get("nickname").and_then(|v| v.as_str()) {
+        if !n.trim().is_empty() {
+            profile.nickname = n.trim().to_string();
+        }
+    }
+    if let Some(a) = body.get("avatar").and_then(|v| v.as_str()) {
+        if !a.trim().is_empty() {
+            profile.avatar = a.trim().to_string();
+        }
+    }
+    if let Some(c) = body.get("avatar_color").and_then(|v| v.as_str()) {
+        if !c.trim().is_empty() {
+            profile.avatar_color = c.trim().to_string();
+        }
+    }
+    match state.core.store.save_chat_profile(&profile) {
+        Ok(()) => Json(ApiResponse::ok(json!({ "profile": profile }))).into_response(),
+        Err(e) => api_error(e, "保存聊天资料失败"),
+    }
+}
+
+async fn chat_create_direct_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let peer_id = body.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
+    match state.core.create_or_open_direct_chat(peer_id) {
+        Ok(conv) => Json(ApiResponse::ok(json!({ "conversation": conv }))).into_response(),
+        Err(e) => api_error(e, "无法为该设备创建加密会话"),
+    }
+}
+
+async fn chat_create_group_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let member_ids: Vec<String> = body
+        .get("member_peer_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    match state.core.create_group_chat(title, member_ids) {
+        Ok(conv) => Json(ApiResponse::ok(json!({ "conversation": conv }))).into_response(),
+        Err(e) => api_error(e, "创建加密聊天组失败"),
+    }
+}
+
+async fn chat_send_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let chat_id = body.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let burn_after_read = body
+        .get("burn_after_read")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let burn_seconds = body
+        .get("burn_seconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as u32;
+    match state
+        .core
+        .send_chat_message(chat_id, text, burn_after_read, burn_seconds)
+        .await
+    {
+        Ok(msg) => Json(ApiResponse::ok(json!({ "message": msg }))).into_response(),
+        Err(e) => api_error(e, "对方当前未在线或连接已关闭，发送失败"),
+    }
+}
+
+async fn chat_send_file_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let chat_id = body.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
+    let file_name = body
+        .get("file_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("attachment.bin");
+    let mime_type = body
+        .get("mime_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("application/octet-stream");
+    let b64 = body
+        .get("bytes_base64")
+        .or_else(|| body.get("content_base64"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let burn_after_read = body
+        .get("burn_after_read")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let burn_seconds = body
+        .get("burn_seconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as u32;
+
+    let Ok(raw) = STANDARD.decode(b64) else {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "文件内容编码无效");
+    };
+    match state
+        .core
+        .send_chat_file(chat_id, file_name, mime_type, raw, burn_after_read, burn_seconds)
+        .await
+    {
+        Ok(msg) => Json(ApiResponse::ok(json!({ "message": msg }))).into_response(),
+        Err(WhooshErrorCode::Sec409EncryptionMismatch) => api_error(
+            WhooshErrorCode::Sec409EncryptionMismatch,
+            "文件加密状态不一致：发送方与接收方需同时开启（或同时关闭）文件发送加密，请检查双方设置",
+        ),
+        Err(e) => api_error(e, "对方当前未在线或连接已断开，文件发送失败"),
+    }
+}
+
+async fn chat_reveal_burn_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let msg_id = body.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+    match state.core.reveal_burn_message(msg_id) {
+        Some(msg) => Json(ApiResponse::ok(json!({ "message": msg }))).into_response(),
+        None => api_error(WhooshErrorCode::Hw404DeviceNotFound, "消息已销毁或不存在"),
+    }
+}
+
+async fn chat_mark_read_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let chat_id = body.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
+    let mark_all = body.get("all").and_then(|v| v.as_bool()).unwrap_or(false) || chat_id == "*";
+    if mark_all {
+        let _ = state.core.store.reset_all_chat_unread();
+    } else if !chat_id.is_empty() {
+        let _ = state.core.store.reset_chat_unread(chat_id);
+    }
+    Json(ApiResponse::ok(json!({ "ok": true }))).into_response()
+}
+
+async fn chat_delete_conversation_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_optional_json(&bytes);
+    let chat_id = body.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
+    if !chat_id.is_empty() {
+        let _ = state.core.store.delete_chat_conversation(chat_id);
+    }
+    Json(ApiResponse::ok(json!({ "deleted": !chat_id.is_empty() }))).into_response()
 }
 
 async fn request_pair_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -905,6 +1999,10 @@ async fn transfer_offer_handler(State(state): State<Arc<AppState>>, bytes: Bytes
                 })))
                 .into_response()
             }
+            Err(WhooshErrorCode::Sec409EncryptionMismatch) => api_error(
+                WhooshErrorCode::Sec409EncryptionMismatch,
+                "文件加密状态不一致：发送方与接收方需同时开启（或同时关闭）文件发送加密，请检查双方设置",
+            ),
             Err(err) => api_error(err, "P2P 批量直传发送失败"),
         };
     }
@@ -938,6 +2036,10 @@ async fn transfer_offer_handler(State(state): State<Arc<AppState>>, bytes: Bytes
             "live_transfer_file_summary": format!("{} · {}", rec.file_name, rec.speed_label)
         })))
         .into_response(),
+        Err(WhooshErrorCode::Sec409EncryptionMismatch) => api_error(
+            WhooshErrorCode::Sec409EncryptionMismatch,
+            "文件加密状态不一致：发送方与接收方需同时开启（或同时关闭）文件发送加密，请检查双方设置",
+        ),
         Err(err) => api_error(err, "P2P 直传发送失败"),
     }
 }
@@ -958,6 +2060,7 @@ async fn webrtc_save_received_handler(State(state): State<Arc<AppState>>, bytes:
         .unwrap_or("Web Peer");
     let b64 = body
         .get("bytes_base64")
+        .or_else(|| body.get("content_base64"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let speed_mbps = body
@@ -1011,17 +2114,35 @@ async fn webrtc_save_received_handler(State(state): State<Arc<AppState>>, bytes:
 async fn native_reveal_path_handler(bytes: Bytes) -> Response {
     let body = parse_optional_json(&bytes);
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    if !path.is_empty() {
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").args(["-R", path]).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("explorer")
-            .args(["/select,", path])
-            .spawn();
+    if path.is_empty() || !Path::new(path).exists() {
+        return api_error(WhooshErrorCode::Hw404DeviceNotFound, "本地文件或目录不存在");
     }
-    Json(ApiResponse::ok(json!({ "revealed": !path.is_empty(), "path": path }))).into_response()
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").args(["-R", path]).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer")
+        .args(["/select,", path])
+        .spawn();
+    Json(ApiResponse::ok(json!({ "revealed": true, "path": path }))).into_response()
+}
+
+async fn native_open_path_handler(bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if path.is_empty() || !Path::new(path).exists() {
+        return api_error(WhooshErrorCode::Hw404DeviceNotFound, "本地文件不存在或已被移除");
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", path])
+        .spawn();
+    Json(ApiResponse::ok(json!({ "opened": true, "path": path }))).into_response()
 }
 
 async fn floating_island_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -1357,6 +2478,417 @@ async fn network_addresses_handler(State(state): State<Arc<AppState>>) -> Respon
     .into_response()
 }
 
+fn parse_stun_mapped_ipv4(pkt: &[u8], expected_tx_id: &[u8; 12]) -> Option<std::net::Ipv4Addr> {
+    if pkt.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let magic = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    if msg_type != 0x0101 || magic != 0x2112_A442 || &pkt[8..20] != expected_tx_id {
+        return None;
+    }
+    let end = (20 + msg_len).min(pkt.len());
+    let mut pos = 20;
+    let mut mapped_fallback: Option<std::net::Ipv4Addr> = None;
+
+    while pos + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]) as usize;
+        pos += 4;
+        if pos + attr_len > end {
+            break;
+        }
+        let val = &pkt[pos..pos + attr_len];
+        // XOR-MAPPED-ADDRESS (0x0020)
+        if attr_type == 0x0020 && attr_len >= 8 && val[1] == 0x01 {
+            let ip_bytes = [
+                val[4] ^ 0x21,
+                val[5] ^ 0x12,
+                val[6] ^ 0xA4,
+                val[7] ^ 0x42,
+            ];
+            return Some(std::net::Ipv4Addr::from(ip_bytes));
+        }
+        // MAPPED-ADDRESS (0x0001) fallback
+        if attr_type == 0x0001 && attr_len >= 8 && val[1] == 0x01 {
+            mapped_fallback = Some(std::net::Ipv4Addr::new(val[4], val[5], val[6], val[7]));
+        }
+        let padded = (attr_len + 3) & !3;
+        pos = pos.saturating_add(padded);
+    }
+
+    mapped_fallback
+}
+
+async fn probe_public_ipv4_via_stun() -> Option<(std::net::Ipv4Addr, &'static str)> {
+    const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
+
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut tx_id = [0u8; 12];
+    tx_id[..8].copy_from_slice(&(now_nanos as u64).to_be_bytes());
+    tx_id[8..12].copy_from_slice(&0x5748_5348u32.to_be_bytes());
+
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
+    req[2..4].copy_from_slice(&0x0000u16.to_be_bytes()); // Length 0
+    req[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes()); // Magic Cookie
+    req[8..20].copy_from_slice(&tx_id);
+
+    for server in STUN_SERVERS {
+        let Ok(addrs) = tokio::time::timeout(
+            Duration::from_millis(1200),
+            tokio::net::lookup_host(server),
+        )
+        .await
+        else {
+            continue;
+        };
+        let Ok(addrs) = addrs else {
+            continue;
+        };
+        let Some(target) = addrs.into_iter().find(|a| a.is_ipv4()) else {
+            continue;
+        };
+        if socket.send_to(&req, target).await.is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 512];
+        if let Ok(Ok((len, _))) = tokio::time::timeout(
+            Duration::from_millis(1500),
+            socket.recv_from(&mut buf),
+        )
+        .await
+        {
+            if let Some(ip) = parse_stun_mapped_ipv4(&buf[..len], &tx_id) {
+                return Some((ip, server));
+            }
+        }
+    }
+    None
+}
+
+fn is_usable_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+}
+
+fn extract_public_ipv4_from_api_body(body: &str) -> Option<std::net::Ipv4Addr> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        for field in ["ip", "public_ip", "origin", "ip_addr"] {
+            if let Some(raw) = v.get(field).and_then(|x| x.as_str()) {
+                for piece in raw.split(',') {
+                    if let Ok(ip) = piece.trim().parse::<std::net::Ipv4Addr>() {
+                        if is_usable_public_ipv4(ip) {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for token in trimmed.split(|c: char| c.is_whitespace() || c == ',' || c == '"' || c == '\'') {
+        if let Ok(ip) = token.trim().parse::<std::net::Ipv4Addr>() {
+            if is_usable_public_ipv4(ip) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+async fn probe_public_ipv4_from_http_endpoint(
+    host: &str,
+    port: u16,
+    path: &str,
+    host_header: &str,
+) -> Option<std::net::Ipv4Addr> {
+    let addrs = tokio::time::timeout(
+        Duration::from_millis(1200),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let target = addrs
+        .into_iter()
+        .find(|a| a.is_ipv4())?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(1300),
+        tokio::net::TcpStream::connect(target),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: whoosh/0.2\r\nAccept: application/json, text/plain\r\nConnection: close\r\n\r\n"
+    );
+    if tokio::time::timeout(Duration::from_millis(800), stream.write_all(req.as_bytes()))
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let read_res = tokio::time::timeout(Duration::from_millis(1500), async {
+        while raw.len() < 8192 {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    if read_res.is_err() && raw.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+        return None;
+    }
+    extract_public_ipv4_from_api_body(body)
+}
+
+async fn probe_public_ipv4_via_https_curl() -> Option<(std::net::Ipv4Addr, &'static str)> {
+    const HTTPS_ENDPOINTS: [(&str, &str); 4] = [
+        ("https://api4.ipify.org?format=json", "https://api4.ipify.org"),
+        ("https://checkip.amazonaws.com", "https://checkip.amazonaws.com"),
+        ("https://icanhazip.com", "https://icanhazip.com"),
+        ("https://ifconfig.me/ip", "https://ifconfig.me/ip"),
+    ];
+    for (url, label) in HTTPS_ENDPOINTS {
+        let Ok(Ok(output)) = tokio::time::timeout(
+            Duration::from_millis(2000),
+            tokio::process::Command::new("curl")
+                .args(["-4", "-fsSL", "--max-time", "2", url])
+                .output(),
+        )
+        .await
+        else {
+            continue;
+        };
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(ip) = extract_public_ipv4_from_api_body(&stdout) {
+                return Some((ip, label));
+            }
+        }
+    }
+    None
+}
+
+async fn probe_public_ipv4_via_web_api() -> Option<(std::net::Ipv4Addr, &'static str)> {
+    const HTTP_ENDPOINTS: [(&str, u16, &str, &str); 3] = [
+        ("api.ipify.org", 80, "/?format=json", "http://api.ipify.org"),
+        ("checkip.amazonaws.com", 80, "/", "http://checkip.amazonaws.com"),
+        ("icanhazip.com", 80, "/", "http://icanhazip.com"),
+    ];
+    for (host, port, path, label) in HTTP_ENDPOINTS {
+        if let Some(ip) = probe_public_ipv4_from_http_endpoint(host, port, path, host).await {
+            return Some((ip, label));
+        }
+    }
+    probe_public_ipv4_via_https_curl().await
+}
+
+async fn resolve_public_ipv4_with_fallback(
+    state: &AppState,
+    force_refresh: bool,
+) -> Option<(std::net::Ipv4Addr, String)> {
+    if !force_refresh {
+        let guard = state.cached_public_ip.lock().await;
+        if let Some((ip, ref src, ts)) = *guard {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return Some((ip, src.clone()));
+            }
+        }
+    }
+
+    let stun_res = probe_public_ipv4_via_stun()
+        .await
+        .filter(|(ip, _)| is_usable_public_ipv4(*ip))
+        .map(|(ip, src)| (ip, format!("STUN ({src})")));
+
+    let resolved = match stun_res {
+        Some(hit) => Some(hit),
+        None => probe_public_ipv4_via_web_api()
+            .await
+            .map(|(ip, src)| (ip, format!("WebAPI ({src})"))),
+    };
+
+    if let Some((ip, ref src)) = resolved {
+        let mut guard = state.cached_public_ip.lock().await;
+        *guard = Some((ip, src.clone(), Instant::now()));
+    }
+    resolved
+}
+
+async fn network_public_ip_handler(State(state): State<Arc<AppState>>) -> Response {
+    let web_port = std::env::var("WHOOSH_WEB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(5179);
+    let (default_lan_ip, _) = detect_network_candidates(web_port);
+
+    match resolve_public_ipv4_with_fallback(&state, true).await {
+        Some((public_ip, source)) => {
+            let public_str = public_ip.to_string();
+            let behind_nat = public_str != default_lan_ip;
+            Json(ApiResponse::ok(json!({
+                "public_ip": public_str,
+                "behind_nat": behind_nat,
+                "default_lan_ip": default_lan_ip,
+                "web_port": web_port,
+                "origin": format!("http://{public_str}:{web_port}"),
+                "source": source
+            })))
+            .into_response()
+        }
+        None => api_error(
+            WhooshErrorCode::Sig400InvalidRoomFormat,
+            "无法通过 STUN 或公网 IP API 探测出口地址，请检查外网连接",
+        ),
+    }
+}
+
+async fn network_qr_bundle_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let requested_room = body
+        .get("room_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| is_valid_room_id(s))
+        .map(|s| s.to_string());
+    let room_id = requested_room.unwrap_or_else(generate_room_id);
+
+    let (tx, _) = broadcast::channel(64);
+    state.rooms.entry(room_id.clone()).or_insert(RoomSlot {
+        peer_count: 1,
+        locked: false,
+        last_active: Instant::now(),
+        relay_tx: tx,
+    });
+
+    let secret_key = body
+        .get("secret_key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(generate_random_signal_key);
+    let include_public = body
+        .get("include_public")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let web_port = std::env::var("WHOOSH_WEB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(5179);
+
+    let mut ordered_lan_ips = enumerate_interface_ipv4s();
+    if let Some(default_ip) = probe_default_route_ipv4() {
+        ordered_lan_ips.retain(|(_, ip)| *ip != default_ip);
+        ordered_lan_ips.insert(0, ("default".into(), default_ip));
+    }
+
+    let mut ips: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, ip) in ordered_lan_ips {
+        let s = ip.to_string();
+        if seen.insert(s.clone()) {
+            ips.push(s);
+            if ips.len() >= 8 {
+                break;
+            }
+        }
+    }
+    let has_lan = !ips.is_empty();
+
+    let mut has_public = false;
+    let mut public_source = String::new();
+    if include_public {
+        if let Ok(Some((pub_ip, src))) = tokio::time::timeout(
+            Duration::from_millis(2400),
+            resolve_public_ipv4_with_fallback(&state, false),
+        )
+        .await
+        {
+            let pub_str = pub_ip.to_string();
+            has_public = true;
+            public_source = src;
+            if seen.insert(pub_str.clone()) {
+                ips.push(pub_str);
+            }
+        }
+    }
+
+    if ips.is_empty() {
+        ips.push("127.0.0.1".to_string());
+    }
+    ips.truncate(10);
+
+    let Ok(identity) = state.core.store.get_identity() else {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "读取本机身份失败");
+    };
+    let display_name = state
+        .core
+        .store
+        .get_prefs()
+        .map(|p| p.device_name)
+        .unwrap_or_else(|_| "Whoosh Desktop".to_string());
+
+    let bundle = QrEndpointBundle {
+        v: 1,
+        p: identity.peer_id,
+        n: display_name,
+        fp: identity.fingerprint,
+        dt: "desktop".to_string(),
+        t: state.core.tcp_port,
+        h: state.core.http_port,
+        w: web_port,
+        ips,
+    };
+
+    let Ok(raw_json) = serde_json::to_vec(&bundle) else {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "序列化配对数据失败");
+    };
+    let Ok(sealed) = encrypt_signal_payload(&secret_key, &raw_json) else {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "加密配对地址失败");
+    };
+
+    let pairing_url = format!("whoosh://pair?r={room_id}&ep={sealed}#key={secret_key}");
+    Json(ApiResponse::ok(json!({
+        "room_id": room_id,
+        "secret_key": secret_key,
+        "ep": sealed,
+        "pairing_url": pairing_url,
+        "endpoint_count": bundle.ips.len(),
+        "has_lan": has_lan,
+        "has_public": has_public,
+        "public_source": public_source
+    })))
+    .into_response()
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     ws.on_upgrade(move |socket| handle_ws_socket(socket, state))
 }
@@ -1587,6 +3119,8 @@ mod tests {
                 http_port: 0,
                 accent_hex: "#C8D6FC".into(),
                 badge_hex: "#638CEB".into(),
+                remark: String::new(),
+                error_message: String::new(),
             })
             .unwrap();
         let core_b = WhooshCoreNode::start(store_b.clone(), 0, 0, false).await.unwrap();
@@ -1712,5 +3246,349 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("http"));
+    }
+
+    #[test]
+    fn stun_xor_mapped_address_decodes_ipv4() {
+        let tx_id = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        // XOR-MAPPED-ADDRESS for 203.0.113.45:5179 XORed with magic cookie 0x2112A442
+        let mut pkt = vec![
+            0x01, 0x01, // Binding Success Response
+            0x00, 0x0c, // Attr length = 12
+            0x21, 0x12, 0xA4, 0x42, // Magic cookie
+        ];
+        pkt.extend_from_slice(&tx_id);
+        pkt.extend_from_slice(&[
+            0x00, 0x20, // XOR-MAPPED-ADDRESS
+            0x00, 0x08, // length 8
+            0x00, 0x01, // IPv4 family
+            0x35, 0x29, // x-port
+            203 ^ 0x21,
+            0 ^ 0x12,
+            113 ^ 0xA4,
+            45 ^ 0x42,
+        ]);
+        let ip = parse_stun_mapped_ipv4(&pkt, &tx_id).expect("decoded ipv4");
+        assert_eq!(ip, std::net::Ipv4Addr::new(203, 0, 113, 45));
+    }
+
+    #[tokio::test]
+    async fn scan_or_join_registers_mobile_reverse_lan_direct_peer() {
+        let app = test_app().await;
+        let payload = json!({
+            "url": "http://192.168.1.88:54321/?r=room1234567890123456&peer=peer_mob_1&name=My%20iPhone&fp=sha256%3Aabc&dt=mobile#key=secret123"
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_scan_or_join_room")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["data"]["direct_peer"]["peer_id"], "peer_mob_1");
+        assert_eq!(v["data"]["direct_peer"]["ip_addr"], "192.168.1.88");
+        assert_eq!(v["data"]["direct_peer"]["tcp_port"], 54321);
+
+        let peers_res = app
+            .oneshot(
+                Request::get("/v1/ipc/discovery.list_peers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let p_bytes = axum::body::to_bytes(peers_res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let p_json: Value = serde_json::from_slice(&p_bytes).unwrap();
+        let peers = p_json["data"]["peers"].as_array().unwrap();
+        assert!(peers.iter().any(|p| p["peer_id"] == "peer_mob_1" && p["ip_addr"] == "192.168.1.88"));
+    }
+
+    #[tokio::test]
+    async fn scan_or_join_establishes_bidirectional_reverse_lan_control_and_pull_stream() {
+        let app = test_app().await;
+        let mobile_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mob_port = mobile_listener.local_addr().unwrap().port();
+        let mob_peer_id = "peer_mob_rev_bi_1";
+
+        let payload = json!({
+            "url": format!(
+                "http://127.0.0.1:{mob_port}/?r=room1234567890123456&peer={mob_peer_id}&name=TestPhone&fp=sha256%3Amobfp&dt=mobile#key=secret123"
+            )
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_scan_or_join_room")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 1. Mobile accepts Desktop's persistent reverse-LAN control stream ("transport": "lan_quic")
+        let (ctrl_stream, _) = tokio::time::timeout(Duration::from_secs(3), mobile_listener.accept())
+            .await
+            .expect("reverse tunnel accept timeout")
+            .unwrap();
+        let (r, mut w) = tokio::io::split(ctrl_stream);
+        let mut reader = BufReader::new(r);
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).await.unwrap();
+        let hello: Value = serde_json::from_str(&hello_line).unwrap();
+        assert_eq!(hello["packet_kind"], "usb_hello");
+        assert_eq!(hello["transport"], "lan_quic");
+
+        w.write_all(
+            format!(
+                "{{\"packet_kind\":\"usb_hello_ack\",\"peer_id\":\"{mob_peer_id}\",\"display_name\":\"TestPhone\",\"device_type\":\"mobile\",\"fingerprint\":\"sha256:mobfp\",\"tcp_port\":{mob_port}}}\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        w.flush().await.unwrap();
+
+        // 2. Mobile requests reverse data channel via usb_pull_request -> Desktop dials back usb_pull_ready
+        w.write_all(b"{\"packet_kind\":\"usb_pull_request\",\"pull_id\":\"pull_rev_1\"}\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+
+        let (data_stream, _) = tokio::time::timeout(Duration::from_secs(3), mobile_listener.accept())
+            .await
+            .expect("reverse data pull timeout")
+            .unwrap();
+        let mut data_reader = BufReader::new(data_stream);
+        let mut ready_line = String::new();
+        data_reader.read_line(&mut ready_line).await.unwrap();
+        let ready: Value = serde_json::from_str(&ready_line).unwrap();
+        assert_eq!(ready["packet_kind"], "usb_pull_ready");
+        assert_eq!(ready["pull_id"], "pull_rev_1");
+    }
+
+    #[tokio::test]
+    async fn encryption_mismatch_rejects_and_history_delete_works() {
+        let store_rx = Arc::new(WhooshStore::open(None).unwrap());
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_enc_rx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+        let mut prefs_rx = store_rx.get_prefs().unwrap();
+        prefs_rx.save_dir = tmp_rx.to_string_lossy().to_string();
+        prefs_rx.encrypt_file_transfer = false;
+        store_rx.save_prefs(&prefs_rx).unwrap();
+
+        let store_tx = Arc::new(WhooshStore::open(None).unwrap());
+        let id_tx = store_tx.get_identity().unwrap();
+        store_rx
+            .upsert_trusted_peer(&whoosh_core::PeerDevice {
+                peer_id: id_tx.peer_id.clone(),
+                display_name: "TxNode".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_tx.fingerprint.clone(),
+                transport: whoosh_protocol::TransportKind::LanQuic,
+                trust_level: TrustLevel::TrustedPermanent,
+                network_hint: "trusted".into(),
+                online: true,
+                ip_addr: "127.0.0.1".into(),
+                tcp_port: 0,
+                http_port: 0,
+                accent_hex: "#D0F0DC".into(),
+                badge_hex: "#10B981".into(),
+                remark: String::new(),
+                error_message: String::new(),
+            })
+            .unwrap();
+
+        let core_rx = WhooshCoreNode::start(store_rx.clone(), 0, 0, false).await.unwrap();
+        let core_tx = WhooshCoreNode::start(store_tx.clone(), 0, 0, false).await.unwrap();
+        let id_rx = store_rx.get_identity().unwrap();
+        let rx_addr: SocketAddr = format!("127.0.0.1:{}", core_rx.tcp_port).parse().unwrap();
+
+        // 1. Tx encrypted (true) -> Rx unencrypted (false) must return Sec409EncryptionMismatch & record peer error
+        let mismatch_err = core_tx
+            .send_bytes_to_addr(rx_addr, &id_rx.peer_id, "RxNode", "secret.txt", b"abc")
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch_err, WhooshErrorCode::Sec409EncryptionMismatch);
+        assert!(core_rx.peer_errors.get(&id_tx.peer_id).is_some());
+        assert!(!core_rx.list_system_alerts().is_empty());
+
+        // 2. Match both to unencrypted (false) -> succeeds & clears peer error
+        let mut prefs_tx = store_tx.get_prefs().unwrap();
+        prefs_tx.encrypt_file_transfer = false;
+        store_tx.save_prefs(&prefs_tx).unwrap();
+        let ok_rec = core_tx
+            .send_bytes_to_addr(rx_addr, &id_rx.peer_id, "RxNode", "plain.txt", b"hello plain")
+            .await
+            .unwrap();
+        assert_eq!(ok_rec.status, TransferStatus::Completed);
+        assert!(core_tx.peer_errors.get(&id_rx.peer_id).is_none());
+
+        // 3. Test /ipc/history.delete HTTP endpoint on single & multiple items
+        let rec2 = core_tx
+            .send_bytes_to_addr(rx_addr, &id_rx.peer_id, "RxNode", "plain2.txt", b"two")
+            .await
+            .unwrap();
+        let app_tx = build_app(AppState::new(core_tx.clone()));
+        assert_eq!(store_tx.list_transfers().unwrap().len(), 2);
+
+        let del_res = app_tx
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/history.delete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "transfer_ids": [ok_rec.transfer_id] }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+        let remain = store_tx.list_transfers().unwrap();
+        assert_eq!(remain.len(), 1);
+        assert_eq!(remain[0].transfer_id, rec2.transfer_id);
+        let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
+
+    #[tokio::test]
+    async fn public_ip_api_body_parser_handles_json_and_plaintext_and_rejects_private() {
+        assert_eq!(
+            extract_public_ipv4_from_api_body(r#"{"ip":"203.0.113.77"}"#),
+            Some(std::net::Ipv4Addr::new(203, 0, 113, 77))
+        );
+        assert_eq!(
+            extract_public_ipv4_from_api_body("198.51.100.12\n"),
+            Some(std::net::Ipv4Addr::new(198, 51, 100, 12))
+        );
+        assert_eq!(
+            extract_public_ipv4_from_api_body(r#"{"origin":"192.168.1.1, 203.0.113.99"}"#),
+            Some(std::net::Ipv4Addr::new(203, 0, 113, 99))
+        );
+        assert_eq!(extract_public_ipv4_from_api_body("192.168.1.1"), None);
+        assert_eq!(extract_public_ipv4_from_api_body("<html>error</html>"), None);
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = mock_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ip\":\"203.0.113.55\"}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let detected =
+            probe_public_ipv4_from_http_endpoint("127.0.0.1", mock_port, "/", "127.0.0.1").await;
+        assert_eq!(detected, Some(std::net::Ipv4Addr::new(203, 0, 113, 55)));
+    }
+
+    #[tokio::test]
+    async fn qr_bundle_encrypts_ips_and_scan_or_join_probes_sequentially_to_reachable_ip() {
+        let app = test_app().await;
+
+        // 1. /v1/network/qr_bundle seals all IPs into `ep` with zero plaintext IPs in pairing_url
+        let bundle_res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/network/qr_bundle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "include_public": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bundle_res.status(), StatusCode::OK);
+        let b_bytes = axum::body::to_bytes(bundle_res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let b_json: Value = serde_json::from_slice(&b_bytes).unwrap();
+        assert_eq!(b_json["success"], true);
+        let pairing_url = b_json["data"]["pairing_url"].as_str().unwrap();
+        let secret_key = b_json["data"]["secret_key"].as_str().unwrap();
+        let ep = b_json["data"]["ep"].as_str().unwrap();
+        assert!(pairing_url.starts_with("whoosh://pair?"));
+        assert!(pairing_url.contains("ep="));
+        assert!(pairing_url.contains("#key="));
+        assert!(!pairing_url.contains("127.0.0.1"));
+        assert!(!pairing_url.contains("192.168."));
+        assert!(!pairing_url.contains("10."));
+        let decrypted = decrypt_signal_payload(secret_key, ep).unwrap();
+        let bundle_parsed: QrEndpointBundle = serde_json::from_slice(&decrypted).unwrap();
+        assert!(!bundle_parsed.ips.is_empty());
+
+        // 2. Sequential probing: first IP (192.0.2.1 TEST-NET) unreachable -> falls back to second IP (127.0.0.1)
+        let mobile_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mob_port = mobile_listener.local_addr().unwrap().port();
+        let mob_key = generate_random_signal_key();
+        let mob_bundle = QrEndpointBundle {
+            v: 1,
+            p: "peer_mob_enc_seq_1".into(),
+            n: "EncryptedPhone".into(),
+            fp: "sha256:encphone".into(),
+            dt: "mobile".into(),
+            t: mob_port,
+            h: 0,
+            w: 0,
+            ips: vec!["192.0.2.1".into(), "127.0.0.1".into()],
+        };
+        let mob_ep =
+            encrypt_signal_payload(&mob_key, &serde_json::to_vec(&mob_bundle).unwrap()).unwrap();
+        let enc_url = format!("whoosh://pair?r=room1234567890123456&ep={mob_ep}#key={mob_key}");
+
+        // Mobile listener replies to usb_hello with usb_hello_ack so inline application-layer handshake completes.
+        let accept_task = tokio::spawn(async move {
+            let (ctrl_stream, _) =
+                tokio::time::timeout(Duration::from_secs(4), mobile_listener.accept())
+                    .await
+                    .expect("reverse tunnel accept timeout")
+                    .unwrap();
+            let (r, mut w) = tokio::io::split(ctrl_stream);
+            let mut reader = BufReader::new(r);
+            let mut hello_line = String::new();
+            reader.read_line(&mut hello_line).await.unwrap();
+            let hello: Value = serde_json::from_str(&hello_line).unwrap();
+            assert_eq!(hello["packet_kind"], "usb_hello");
+            w.write_all(
+                format!(
+                    "{{\"packet_kind\":\"usb_hello_ack\",\"peer_id\":\"peer_mob_enc_seq_1\",\"display_name\":\"EncryptedPhone\",\"device_type\":\"mobile\",\"fingerprint\":\"sha256:encphone\",\"tcp_port\":{mob_port}}}\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let join_res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_scan_or_join_room")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "url": enc_url }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(join_res.status(), StatusCode::OK);
+        let j_bytes = axum::body::to_bytes(join_res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let j_json: Value = serde_json::from_slice(&j_bytes).unwrap();
+        assert_eq!(j_json["data"]["encrypted"], true);
+        assert_eq!(j_json["data"]["probed_attempts"], 2);
+        assert_eq!(j_json["data"]["total_candidates"], 2);
+        assert_eq!(j_json["data"]["direct_peer"]["ip_addr"], "127.0.0.1");
+        assert_eq!(j_json["data"]["direct_peer"]["tcp_port"], mob_port);
+        accept_task.await.unwrap();
     }
 }

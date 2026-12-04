@@ -1,9 +1,12 @@
+pub mod chat;
 pub mod identity;
 pub mod lan_p2p;
 pub mod store;
 
 use rand::RngCore;
 use whoosh_protocol::TransportKind;
+
+pub use chat::{ChatAttachment, ChatConversation, ChatMember, ChatMessage, ChatProfile};
 
 pub use identity::{default_inbox_dir, real_host_display_name, DeviceIdentity};
 pub use lan_p2p::{
@@ -113,6 +116,8 @@ mod tests {
                 http_port: 0,
                 accent_hex: "#C8D6FC".into(),
                 badge_hex: "#638CEB".into(),
+                remark: String::new(),
+                error_message: String::new(),
             })
             .unwrap();
 
@@ -281,6 +286,8 @@ mod tests {
                 http_port: 0,
                 accent_hex: "#C8D6FC".into(),
                 badge_hex: "#638CEB".into(),
+                remark: String::new(),
+                error_message: String::new(),
             })
             .unwrap();
 
@@ -313,6 +320,9 @@ mod tests {
                     blake3_hex: Some(digest_hex),
                 }],
                 cipher_suite: None,
+                sender_tcp_port: 0,
+                sender_device_type: None,
+                chat_attachment: false,
             };
             let mut line = serde_json::to_vec(&offer).unwrap();
             line.push(b'\n');
@@ -371,5 +381,140 @@ mod tests {
         assert!(rx_store.get_checkpoint(&offer_id, 1).unwrap().is_none());
 
         std::fs::remove_dir_all(&tmp_inbox).unwrap();
+    }
+
+    #[test]
+    fn peer_remark_persists_across_store_queries() {
+        let store = WhooshStore::open(None).unwrap();
+        store
+            .upsert_trusted_peer(&PeerDevice {
+                peer_id: "peer_phone_1".into(),
+                display_name: "iPhone".into(),
+                device_type: "mobile".into(),
+                fingerprint: "sha256:phone1".into(),
+                transport: TransportKind::LanQuic,
+                trust_level: TrustLevel::TrustedPermanent,
+                network_hint: "trusted".into(),
+                online: false,
+                ip_addr: String::new(),
+                tcp_port: 0,
+                http_port: 0,
+                accent_hex: "#F6BFD3".into(),
+                badge_hex: "#EC6E9B".into(),
+                remark: String::new(),
+                error_message: String::new(),
+            })
+            .unwrap();
+        let map = store.set_peer_remark("peer_phone_1", "我的主力机").unwrap();
+        assert_eq!(map.get("peer_phone_1").map(String::as_str), Some("我的主力机"));
+        let trusted = store.list_trusted_peers().unwrap();
+        assert_eq!(trusted[0].remark, "我的主力机");
+    }
+
+    #[tokio::test]
+    async fn encrypted_direct_group_chat_and_burn_after_reading() {
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let s_c = Arc::new(WhooshStore::open(None).unwrap());
+
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        let node_c = WhooshCoreNode::start(s_c.clone(), 0, 0, false).await.unwrap();
+
+        let id_a = s_a.get_identity().unwrap();
+        let id_b = s_b.get_identity().unwrap();
+        let id_c = s_c.get_identity().unwrap();
+
+        for (target, pid, name, fp, port) in [
+            (&node_a, &id_b.peer_id, "Phone B", &id_b.fingerprint, node_b.tcp_port),
+            (&node_a, &id_c.peer_id, "Tablet C", &id_c.fingerprint, node_c.tcp_port),
+            (&node_b, &id_a.peer_id, "Mac A", &id_a.fingerprint, node_a.tcp_port),
+            (&node_c, &id_a.peer_id, "Mac A", &id_a.fingerprint, node_a.tcp_port),
+        ] {
+            target.record_beacon(
+                whoosh_protocol::LanBeaconPacket {
+                    proto: "whoosh-lan-v1".into(),
+                    peer_id: pid.clone(),
+                    display_name: name.into(),
+                    device_type: "mobile".into(),
+                    fingerprint: fp.clone(),
+                    tcp_port: port,
+                    http_port: 0,
+                    dnd_enabled: false,
+                    sent_at_ms: now_millis(),
+                },
+                "127.0.0.1".into(),
+            );
+        }
+
+        // 1. 1-on-1 encrypted chat + burn after reading
+        let dm = node_a.create_or_open_direct_chat(&id_b.peer_id).unwrap();
+        let sent_dm = node_a
+            .send_chat_message(&dm.chat_id, "Top Secret DM", true, 5)
+            .await
+            .unwrap();
+        assert!(sent_dm.encrypted);
+        assert!(sent_dm.burn_after_read);
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let b_msgs = s_b.list_chat_messages(Some(&dm.chat_id)).unwrap();
+        assert_eq!(b_msgs.len(), 1);
+        assert_eq!(b_msgs[0].text, "Top Secret DM");
+        assert!(b_msgs[0].burn_after_read);
+        assert!(!b_msgs[0].burned);
+
+        // Manually burn via store and confirm text wiped
+        s_b.burn_chat_message(&b_msgs[0].msg_id).unwrap();
+        let b_after = s_b.get_chat_message(&b_msgs[0].msg_id).unwrap().unwrap();
+        assert!(b_after.burned);
+        assert!(b_after.text.is_empty());
+
+        // 2. 3-node encrypted group chat
+        let grp = node_a
+            .create_group_chat("测试加密群", vec![id_b.peer_id.clone(), id_c.peer_id.clone()])
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = node_a
+            .send_chat_message(&grp.chat_id, "Group Secret!", false, 0)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(s_b.list_chat_messages(Some(&grp.chat_id)).unwrap()[0].text, "Group Secret!");
+        assert_eq!(s_c.list_chat_messages(Some(&grp.chat_id)).unwrap()[0].text, "Group Secret!");
+    }
+
+    #[tokio::test]
+    async fn usb_peer_auto_trusted_and_offline_chat_send_fails_cleanly() {
+        let store = Arc::new(WhooshStore::open(None).unwrap());
+        let node = WhooshCoreNode::start(store.clone(), 0, 0, false).await.unwrap();
+
+        node.record_usb_peer(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: "peer_usb_iphone".into(),
+                display_name: "USB iPhone".into(),
+                device_type: "mobile".into(),
+                fingerprint: "sha256:usbphone".into(),
+                tcp_port: 49999,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        let online = node.list_online_peers();
+        assert_eq!(online.len(), 1);
+        assert_eq!(online[0].trust_level, TrustLevel::TrustedPermanent);
+        assert_eq!(online[0].transport, TransportKind::UsbDirect);
+
+        let dm = node.create_or_open_direct_chat("peer_usb_iphone").unwrap();
+        // Simulate closing USB tunnel
+        node.live_peers.remove("peer_usb_iphone");
+        let send_err = node.send_chat_message(&dm.chat_id, "should fail", false, 0).await;
+        assert_eq!(
+            send_err.unwrap_err(),
+            whoosh_protocol::WhooshErrorCode::Hw404DeviceNotFound
+        );
     }
 }
