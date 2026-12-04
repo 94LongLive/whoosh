@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::warn;
 use uuid::Uuid;
@@ -74,6 +75,10 @@ pub struct ChatConversation {
     pub updated_at_ms: i64,
 }
 
+fn default_send_status() -> String {
+    "sent".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub msg_id: String,
@@ -92,6 +97,10 @@ pub struct ChatMessage {
     pub sent_at_ms: i64,
     #[serde(default)]
     pub attachment: Option<ChatAttachment>,
+    #[serde(default)]
+    pub read_at_ms: Option<i64>,
+    #[serde(default = "default_send_status")]
+    pub send_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,11 +237,11 @@ impl WhooshStore {
         self.with_conn(|conn| {
             let sql = if chat_id.is_some() {
                 "SELECT msg_id, chat_id, sender_peer_id, sender_nickname, sender_avatar, sender_avatar_color,
-                        text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json
+                        text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json, read_at_ms, send_status
                  FROM chat_messages WHERE chat_id = ?1 ORDER BY sent_at_ms ASC"
             } else {
                 "SELECT msg_id, chat_id, sender_peer_id, sender_nickname, sender_avatar, sender_avatar_color,
-                        text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json
+                        text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json, read_at_ms, send_status
                  FROM chat_messages ORDER BY sent_at_ms ASC"
             };
             let mut stmt = conn
@@ -257,6 +266,12 @@ impl WhooshStore {
                     outgoing: row.get::<_, i64>(12)? != 0,
                     sent_at_ms: row.get(13)?,
                     attachment,
+                    read_at_ms: row.get(15).ok().flatten(),
+                    send_status: row
+                        .get::<_, Option<String>>(16)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(default_send_status),
                 })
             };
             let rows = if let Some(cid) = chat_id {
@@ -278,7 +293,7 @@ impl WhooshStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT msg_id, chat_id, sender_peer_id, sender_nickname, sender_avatar, sender_avatar_color,
-                            text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json
+                            text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json, read_at_ms, send_status
                      FROM chat_messages WHERE msg_id = ?1",
                 )
                 .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
@@ -302,6 +317,12 @@ impl WhooshStore {
                         outgoing: row.get::<_, i64>(12)? != 0,
                         sent_at_ms: row.get(13)?,
                         attachment,
+                        read_at_ms: row.get(15).ok().flatten(),
+                        send_status: row
+                            .get::<_, Option<String>>(16)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(default_send_status),
                     })
                 })
                 .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
@@ -321,8 +342,8 @@ impl WhooshStore {
             conn.execute(
                 "INSERT OR IGNORE INTO chat_messages
                  (msg_id, chat_id, sender_peer_id, sender_nickname, sender_avatar, sender_avatar_color,
-                  text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                  text, encrypted, burn_after_read, burn_seconds, revealed_at_ms, burned, outgoing, sent_at_ms, attachment_json, read_at_ms, send_status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     msg.msg_id,
                     msg.chat_id,
@@ -339,9 +360,19 @@ impl WhooshStore {
                     if msg.outgoing { 1 } else { 0 },
                     msg.sent_at_ms,
                     att_json,
+                    msg.read_at_ms,
+                    msg.send_status,
                 ],
             )
             .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_chat_message(&self, msg_id: &str) -> Result<(), WhooshErrorCode> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM chat_messages WHERE msg_id = ?1", params![msg_id])
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
             Ok(())
         })
     }
@@ -371,6 +402,56 @@ impl WhooshStore {
             Ok(())
         })
     }
+
+    pub fn list_unseen_incoming_chat_msgs(
+        &self,
+        chat_id: &str,
+    ) -> Result<Vec<(String, String)>, WhooshErrorCode> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT msg_id, sender_peer_id FROM chat_messages
+                     WHERE chat_id = ?1 AND outgoing = 0 AND read_at_ms IS NULL",
+                )
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            let rows = stmt
+                .query_map(params![chat_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|_| WhooshErrorCode::Dsk500IoFailure)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn mark_chat_messages_read(
+        &self,
+        msg_ids: &[String],
+        read_at_ms: i64,
+        outgoing_only: bool,
+    ) -> Result<(), WhooshErrorCode> {
+        if msg_ids.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let sql = if outgoing_only {
+                "UPDATE chat_messages SET read_at_ms = COALESCE(read_at_ms, ?1) WHERE msg_id = ?2 AND outgoing = 1"
+            } else {
+                "UPDATE chat_messages SET read_at_ms = COALESCE(read_at_ms, ?1) WHERE msg_id = ?2"
+            };
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            for id in msg_ids {
+                stmt.execute(params![read_at_ms, id])
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 impl WhooshCoreNode {
@@ -386,6 +467,76 @@ impl WhooshCoreNode {
             .find(|p| p.peer_id == peer_id)
     }
 
+    async fn send_chat_packet_with_ack(
+        &self,
+        peer_id: &str,
+        addr_hint: Option<(&str, u16)>,
+        json_val: &Value,
+    ) -> Result<(), WhooshErrorCode> {
+        let mut line = serde_json::to_string(json_val).map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        line.push('\n');
+
+        // 1. Prefer active persistent USB / reverse-LAN control tunnel
+        if let Some(tx) = self.usb_tx_channels.get(peer_id) {
+            if !tx.is_closed() && tx.send(line.clone()).is_ok() {
+                return Ok(());
+            }
+            drop(tx);
+            self.usb_tx_channels.remove(peer_id);
+        }
+
+        // 2. Verify live online peer & pre-check reachability before sending
+        let live_addr = self.live_peers.get(peer_id).and_then(|e| {
+            let d = &e.value().device;
+            if !d.ip_addr.is_empty() && d.tcp_port > 0 {
+                parse_host_port(&d.ip_addr, d.tcp_port)
+            } else {
+                None
+            }
+        });
+        let target_addr = live_addr.or_else(|| {
+            let (ip, port) = addr_hint?;
+            if !ip.is_empty() && ip != "127.0.0.1" && port > 0 && self.live_peers.contains_key(peer_id) {
+                parse_host_port(ip, port)
+            } else {
+                None
+            }
+        });
+        let Some(addr) = target_addr else {
+            return Err(WhooshErrorCode::Hw404DeviceNotFound);
+        };
+
+        let Some(pong_pid) = Self::probe_whoosh_peer_addr(addr, Duration::from_millis(1200)).await else {
+            self.live_peers.remove(peer_id);
+            return Err(WhooshErrorCode::Hw404DeviceNotFound);
+        };
+        if !pong_pid.is_empty() && pong_pid != peer_id {
+            self.live_peers.remove(peer_id);
+            return Err(WhooshErrorCode::Hw404DeviceNotFound);
+        }
+
+        let stream = match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(_)) | Err(_) => return Err(WhooshErrorCode::Trn408IceTimeout),
+        };
+        let (read_half, mut write_half) = stream.into_split();
+        let write_res = tokio::time::timeout(Duration::from_secs(4), async {
+            write_half.write_all(line.as_bytes()).await?;
+            write_half.flush().await
+        })
+        .await;
+        if !matches!(write_res, Ok(Ok(()))) {
+            return Err(WhooshErrorCode::Trn408IceTimeout);
+        }
+        let mut reader = tokio::io::BufReader::new(read_half);
+        let mut ack_line = String::new();
+        let ack_res = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut ack_line)).await;
+        if !matches!(ack_res, Ok(Ok(n)) if n > 0) {
+            return Err(WhooshErrorCode::Trn408IceTimeout);
+        }
+        Ok(())
+    }
+
     async fn send_json_line_to_peer(&self, peer_id: &str, addr_hint: Option<(&str, u16)>, json_val: &Value) -> bool {
         let mut line = match serde_json::to_string(json_val) {
             Ok(s) => s,
@@ -395,7 +546,7 @@ impl WhooshCoreNode {
 
         // 1. Prefer persistent USB tunnel if active for this peer
         if let Some(tx) = self.usb_tx_channels.get(peer_id) {
-            if tx.send(line.clone()).is_ok() {
+            if !tx.is_closed() && tx.send(line.clone()).is_ok() {
                 return true;
             }
         }
@@ -422,8 +573,11 @@ impl WhooshCoreNode {
         };
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
             Ok(Ok(mut stream)) => {
-                let _ = stream.write_all(line.as_bytes()).await;
-                let _ = stream.flush().await;
+                let _ = tokio::time::timeout(Duration::from_secs(4), async {
+                    stream.write_all(line.as_bytes()).await?;
+                    stream.flush().await
+                })
+                .await;
                 true
             }
             _ => false,
@@ -730,6 +884,7 @@ impl WhooshCoreNode {
 
         let mut remote_count = 0usize;
         let mut delivered_count = 0usize;
+        let mut last_err = WhooshErrorCode::Hw404DeviceNotFound;
         for member in &conv.members {
             if member.peer_id == own_id.peer_id {
                 continue;
@@ -766,22 +921,48 @@ impl WhooshCoreNode {
             if conv.chat_type == "group" {
                 pkt["members"] = serde_json::to_value(&conv.members).unwrap_or(Value::Null);
             }
-            let ok = self
-                .send_json_line_to_peer(
+            match self
+                .send_chat_packet_with_ack(
                     &member.peer_id,
                     Some((&member.ip_addr, member.tcp_port)),
                     &pkt,
                 )
-                .await;
-            if ok {
-                delivered_count += 1;
-            } else {
-                warn!(peer_id = %member.peer_id, "failed delivering encrypted chat packet");
+                .await
+            {
+                Ok(()) => {
+                    delivered_count += 1;
+                }
+                Err(e) => {
+                    last_err = e;
+                    warn!(peer_id = %member.peer_id, ?e, "failed delivering encrypted chat packet");
+                }
             }
         }
 
         if remote_count > 0 && delivered_count == 0 {
-            return Err(WhooshErrorCode::Hw404DeviceNotFound);
+            let failed_msg = ChatMessage {
+                msg_id,
+                chat_id: chat_id.to_string(),
+                sender_peer_id: own_id.peer_id,
+                sender_nickname: profile.nickname,
+                sender_avatar: profile.avatar,
+                sender_avatar_color: profile.avatar_color,
+                text: trimmed.to_string(),
+                encrypted: true,
+                burn_after_read,
+                burn_seconds: eff_burn_secs,
+                revealed_at_ms: None,
+                burned: false,
+                outgoing: true,
+                sent_at_ms,
+                attachment,
+                read_at_ms: None,
+                send_status: "failed".to_string(),
+            };
+            let _ = self.store.insert_chat_message(&failed_msg);
+            conv.updated_at_ms = sent_at_ms;
+            let _ = self.store.upsert_chat_conversation(&conv);
+            return Err(last_err);
         }
 
         let msg = ChatMessage {
@@ -800,6 +981,8 @@ impl WhooshCoreNode {
             outgoing: true,
             sent_at_ms,
             attachment,
+            read_at_ms: None,
+            send_status: "sent".to_string(),
         };
         self.store.insert_chat_message(&msg)?;
         conv.updated_at_ms = sent_at_ms;
@@ -844,6 +1027,58 @@ impl WhooshCoreNode {
             }
         }
         Some(msg)
+    }
+
+    pub fn mark_chat_seen_and_ack(self: &Arc<Self>, chat_id: &str) {
+        if chat_id.is_empty() {
+            return;
+        }
+        let unseen = self
+            .store
+            .list_unseen_incoming_chat_msgs(chat_id)
+            .unwrap_or_default();
+        if unseen.is_empty() {
+            return;
+        }
+        let now = now_millis();
+        let all_ids: Vec<String> = unseen.iter().map(|(id, _)| id.clone()).collect();
+        let _ = self.store.mark_chat_messages_read(&all_ids, now, false);
+
+        let mut by_sender: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (msg_id, sender_peer_id) in unseen {
+            if !sender_peer_id.is_empty() {
+                by_sender.entry(sender_peer_id).or_default().push(msg_id);
+            }
+        }
+        let own_peer_id = self
+            .store
+            .get_identity()
+            .map(|i| i.peer_id)
+            .unwrap_or_default();
+        let conv_opt = self.store.get_chat_conversation(chat_id).ok().flatten();
+        for (sender_peer_id, msg_ids) in by_sender {
+            let fallback_hint: Option<(String, u16)> = conv_opt
+                .as_ref()
+                .and_then(|c| c.members.iter().find(|m| m.peer_id == sender_peer_id))
+                .filter(|m| !m.ip_addr.is_empty() && m.tcp_port > 0)
+                .map(|m| (m.ip_addr.clone(), m.tcp_port));
+            let node = self.clone();
+            let cid = chat_id.to_string();
+            let reader_id = own_peer_id.clone();
+            tokio::spawn(async move {
+                let pkt = json!({
+                    "packet_kind": "chat_seen_ack",
+                    "chat_id": cid,
+                    "msg_ids": msg_ids,
+                    "reader_peer_id": reader_id,
+                });
+                let hint = fallback_hint
+                    .as_ref()
+                    .map(|(ip, port)| (ip.as_str(), *port));
+                node.send_json_line_to_peer(&sender_peer_id, hint, &pkt)
+                    .await;
+            });
+        }
     }
 
     pub fn handle_incoming_chat_packet(self: &Arc<Self>, val: Value, remote_ip: String) {
@@ -929,6 +1164,25 @@ impl WhooshCoreNode {
                     },
                     remote_ip,
                 );
+            }
+            return;
+        }
+
+        if kind == "chat_seen_ack" {
+            let msg_ids: Vec<String> = val
+                .get("msg_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !msg_ids.is_empty() {
+                let _ = self
+                    .store
+                    .mark_chat_messages_read(&msg_ids, now_millis(), true);
             }
             return;
         }
@@ -1158,6 +1412,8 @@ impl WhooshCoreNode {
                 outgoing: false,
                 sent_at_ms: pt.sent_at_ms,
                 attachment,
+                read_at_ms: None,
+                send_status: "sent".to_string(),
             };
             let _ = self.store.insert_chat_message(&msg);
         }

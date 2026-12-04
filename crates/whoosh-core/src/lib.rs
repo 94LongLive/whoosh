@@ -14,8 +14,8 @@ pub use kvm::{is_kvm_eligible_device_type, KvmActiveSession, KvmPeerProbe, KvmSe
 pub use lan_p2p::{
     beacon_from_mdns_properties, bind_dual_stack_tcp_listener, build_mdns_properties,
     derive_tofu_pin, format_host_port, format_speed_label, normalize_ip_addr, parse_host_port,
-    parse_ip_literal, LanStreamStartOutcome, LiveDiscoveredPeer, OutgoingPairView,
-    PendingTofuOfferView, WhooshCoreNode, MDNS_SERVICE_TYPE,
+    parse_ip_literal, DesktopIncomingAlert, IncomingClipboardView, LanStreamStartOutcome,
+    LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView, WhooshCoreNode, MDNS_SERVICE_TYPE,
 };
 pub use store::{
     now_millis, resolve_non_colliding_path, sanitize_filename, DesktopPrefs, PeerDevice,
@@ -489,6 +489,29 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert_eq!(s_b.list_chat_messages(Some(&grp.chat_id)).unwrap()[0].text, "Group Secret!");
         assert_eq!(s_c.list_chat_messages(Some(&grp.chat_id)).unwrap()[0].text, "Group Secret!");
+
+        // 3. Seen acknowledgement: B marks DM seen -> A's outgoing message gets read_at_ms
+        let a_dm_before = s_a
+            .get_chat_message(&sent_dm.msg_id)
+            .unwrap()
+            .unwrap();
+        assert!(a_dm_before.read_at_ms.is_none());
+        node_b.mark_chat_seen_and_ack(&dm.chat_id);
+        let mut acked = false;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if s_a
+                .get_chat_message(&sent_dm.msg_id)
+                .unwrap()
+                .unwrap()
+                .read_at_ms
+                .is_some()
+            {
+                acked = true;
+                break;
+            }
+        }
+        assert!(acked, "sender A should receive chat_seen_ack updating read_at_ms");
     }
 
     #[tokio::test]
@@ -1451,5 +1474,292 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
+
+    #[tokio::test]
+    async fn prefs_view_mode_chat_failed_status_and_pre_send_probe() {
+        let tmp_dir = std::env::temp_dir().join(format!("whoosh_test_vm_fail_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("state.sqlite3");
+
+        let store = WhooshStore::open(Some(&db_path)).unwrap();
+        let mut prefs = store.get_prefs().unwrap();
+        assert_eq!(prefs.peer_view_mode, "grid");
+        prefs.peer_view_mode = "list".into();
+        store.save_prefs(&prefs).unwrap();
+        drop(store);
+
+        let store_reopened = Arc::new(WhooshStore::open(Some(&db_path)).unwrap());
+        assert_eq!(store_reopened.get_prefs().unwrap().peer_view_mode, "list");
+
+        let node = WhooshCoreNode::start(store_reopened.clone(), 0, 0, false).await.unwrap();
+
+        // Bind & immediately drop a TCP listener to obtain a reliably closed ephemeral port
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let peer_id = format!("peer_offline_{}", Uuid::new_v4().simple());
+        let peer_fp = format!("sha256:offline_{}", Uuid::new_v4().simple());
+        node.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: peer_id.clone(),
+                display_name: "Offline Phone".into(),
+                device_type: "mobile".into(),
+                fingerprint: peer_fp,
+                tcp_port: dead_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+        assert!(node.live_peers.contains_key(&peer_id));
+
+        let conv = node.create_or_open_direct_chat(&peer_id).unwrap();
+
+        let probe_err = node.verify_peer_online_for_send(&peer_id).await.unwrap_err();
+        assert_eq!(probe_err, whoosh_protocol::WhooshErrorCode::Hw404DeviceNotFound);
+        assert!(
+            !node.live_peers.contains_key(&peer_id),
+            "dead peer should be evicted from live_peers after pre-send probe fails"
+        );
+
+        let send_err = node
+            .send_chat_message(&conv.chat_id, "hello offline".into(), false, 30)
+            .await;
+        assert!(send_err.is_err());
+
+        let msgs = store_reopened.list_chat_messages(Some(&conv.chat_id)).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "hello offline");
+        assert_eq!(msgs[0].send_status, "failed");
+
+        store_reopened.delete_chat_message(&msgs[0].msg_id).unwrap();
+        assert!(store_reopened.list_chat_messages(Some(&conv.chat_id)).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn clipboard_push_incoming_file_alert_and_notify_focus_prefs() {
+        let tmp_a = std::env::temp_dir().join(format!("whoosh_test_cb_a_{}", Uuid::new_v4().simple()));
+        let tmp_b = std::env::temp_dir().join(format!("whoosh_test_cb_b_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_a).unwrap();
+        std::fs::create_dir_all(&tmp_b).unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(Some(&tmp_a.join("a.db"))).unwrap());
+        let s_b = Arc::new(WhooshStore::open(Some(&tmp_b.join("b.db"))).unwrap());
+        let mut prefs_b = s_b.get_prefs().unwrap();
+        assert!(prefs_b.notify_on_incoming_file);
+        assert!(prefs_b.auto_focus_on_incoming_file);
+        prefs_b.notify_on_incoming_file = false;
+        prefs_b.auto_focus_on_incoming_file = true;
+        s_b.save_prefs(&prefs_b).unwrap();
+        let reopened_prefs_b = s_b.get_prefs().unwrap();
+        assert!(!reopened_prefs_b.notify_on_incoming_file);
+        assert!(reopened_prefs_b.auto_focus_on_incoming_file);
+
+        let id_a = s_a.get_identity().unwrap();
+        let id_b = s_b.get_identity().unwrap();
+        s_b.upsert_trusted_peer(&PeerDevice {
+            peer_id: id_a.peer_id.clone(),
+            display_name: "Sender Node A".into(),
+            device_type: "desktop".into(),
+            fingerprint: id_a.fingerprint.clone(),
+            transport: TransportKind::LanQuic,
+            trust_level: whoosh_protocol::TrustLevel::TrustedPermanent,
+            network_hint: String::new(),
+            online: true,
+            ip_addr: "127.0.0.1".into(),
+            tcp_port: 0,
+            http_port: 0,
+            accent_hex: "#D0F0DC".into(),
+            badge_hex: "#10B981".into(),
+            remark: String::new(),
+            error_message: String::new(),
+        })
+        .unwrap();
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+
+        let alerts: Arc<std::sync::Mutex<Vec<DesktopIncomingAlert>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alerts_hook = alerts.clone();
+        node_b.set_desktop_alert_hook(Arc::new(move |alert| {
+            alerts_hook.lock().unwrap().push(alert);
+        }));
+
+        node_a.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Receiver Desktop".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        let sent_to = node_a
+            .send_clipboard_text_to_peer(&id_b.peer_id, "hello desktop clipboard")
+            .await
+            .unwrap();
+        assert_eq!(sent_to, "Receiver Desktop");
+
+        let clips = node_b.list_incoming_clipboards();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].text, "hello desktop clipboard");
+        assert!(
+            s_b.list_transfers().unwrap().is_empty(),
+            "clipboard push must not create clipboard_snippet.txt file transfer"
+        );
+        {
+            let recorded = alerts.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(!recorded[0].is_file);
+        }
+
+        node_b.dismiss_incoming_clipboard(Some(&clips[0].clip_id));
+        assert!(node_b.list_incoming_clipboards().is_empty());
+
+        let sample_file = tmp_a.join("photo_clip.png");
+        std::fs::write(&sample_file, b"PNGDATA").unwrap();
+        let tx_recs = node_a
+            .send_paths_to_peer(&id_b.peer_id, vec![sample_file])
+            .await
+            .unwrap();
+        assert_eq!(tx_recs.len(), 1);
+        assert_eq!(tx_recs[0].status, whoosh_protocol::TransferStatus::Completed);
+
+        {
+            let recorded = alerts.lock().unwrap();
+            assert!(
+                recorded.iter().any(|a| a.is_file && a.body.contains("photo_clip.png")),
+                "incoming file offer must fire desktop_alert_hook with is_file = true"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_a);
+        let _ = std::fs::remove_dir_all(&tmp_b);
+    }
+
+    #[tokio::test]
+    async fn qr_direct_peer_reconnects_automatically_after_disconnect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let store_a = Arc::new(WhooshStore::open(None).unwrap());
+        let node_a = WhooshCoreNode::start(store_a, 0, 0, false).await.unwrap();
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let online_flag = Arc::new(AtomicBool::new(false));
+        let remote_seen_hello = Arc::new(AtomicBool::new(false));
+
+        let peer_b_id = format!("peer_mock_mob_{}", Uuid::new_v4().simple());
+        let peer_b_fp = format!("sha256:mock_{}", Uuid::new_v4().simple());
+
+        {
+            let online = online_flag.clone();
+            let seen_hello = remote_seen_hello.clone();
+            let pid = peer_b_id.clone();
+            let fp = peer_b_fp.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = mock_listener.accept().await {
+                    if !online.load(Ordering::Relaxed) {
+                        drop(stream);
+                        continue;
+                    }
+                    let seen = seen_hello.clone();
+                    let pid_c = pid.clone();
+                    let fp_c = fp.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            let kind = v.get("packet_kind").and_then(|k| k.as_str()).unwrap_or("");
+                            if kind == "whoosh_probe_ping" {
+                                let pong = format!(
+                                    "{{\"packet_kind\":\"whoosh_probe_pong\",\"peer_id\":\"{pid_c}\",\"tcp_port\":{mock_port}}}\n"
+                                );
+                                let _ = w.write_all(pong.as_bytes()).await;
+                                let _ = w.flush().await;
+                            } else if kind == "usb_hello" {
+                                seen.store(true, Ordering::Relaxed);
+                                let ack = format!(
+                                    "{{\"packet_kind\":\"usb_hello_ack\",\"peer_id\":\"{pid_c}\",\"display_name\":\"Reconnected Phone\",\"device_type\":\"mobile\",\"fingerprint\":\"{fp_c}\",\"tcp_port\":{mock_port}}}\n"
+                                );
+                                let _ = w.write_all(ack.as_bytes()).await;
+                                let _ = w.flush().await;
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // Initial QR direct connection puts peer B in live_peers & known_direct_peers
+        node_a.record_direct_peer(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: peer_b_id.clone(),
+                display_name: "Reconnected Phone".into(),
+                device_type: "mobile".into(),
+                fingerprint: peer_b_fp.clone(),
+                tcp_port: mock_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+        assert!(node_a.list_online_peers().iter().any(|p| p.peer_id == peer_b_id));
+
+        // Peer goes offline (listener drops connections). Two failed probes move it offline.
+        if let Some(mut e) = node_a.live_peers.get_mut(&peer_b_id) {
+            e.last_seen = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        }
+        node_a.run_reachability_probe_once().await;
+        node_a.run_reachability_probe_once().await;
+        assert!(
+            !node_a.list_online_peers().iter().any(|p| p.peer_id == peer_b_id),
+            "disconnected peer should be removed from online peers"
+        );
+        assert!(
+            node_a
+                .list_offline_known_peers()
+                .iter()
+                .any(|p| p.peer_id == peer_b_id && !p.online),
+            "disconnected QR peer should remain visible in offline known list"
+        );
+
+        // Peer comes back online -> periodic probe brings it back online & connects usb_hello
+        online_flag.store(true, Ordering::Relaxed);
+        node_a.run_reachability_probe_once().await;
+        assert!(
+            node_a.list_online_peers().iter().any(|p| p.peer_id == peer_b_id),
+            "restarted peer must come back online automatically without QR re-scan"
+        );
+        for _ in 0..20 {
+            if remote_seen_hello.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            remote_seen_hello.load(Ordering::Relaxed),
+            "desktop must re-establish outbound usb_hello control stream when QR peer comes back online"
+        );
     }
 }

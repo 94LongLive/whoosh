@@ -122,8 +122,58 @@ function getPeerStateMeta(peer: Peer, isOnline: boolean) {
   };
 }
 
-function getPeerImageSrc(deviceType: string): string {
-  return deviceType === 'mobile' ? '/assets/peer-iphone-3d.png' : '/assets/peer-macbook-3d.png';
+function getPeerImageSrc(deviceType: string, displayName?: string): string {
+  if (deviceType === 'mobile') return '/assets/glass/dev_phone.png';
+  const name = (displayName || '').toLowerCase();
+  if (/studio|mac mini|imac|pc|desktop|台式|win/.test(name)) {
+    return '/assets/glass/dev_pc.png';
+  }
+  return '/assets/glass/dev_laptop.png';
+}
+
+async function fetchJsonWithTimeout(url: string, init: RequestInit, timeoutMs: number) {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { ...init, signal: ctrl.signal });
+    return await resp.json();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('发送请求超时，请检查对端设备是否在线');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function waitForDcDrain(dc: RTCDataChannel, timeoutMs = 15000): Promise<void> {
+  if (dc.readyState !== 'open') {
+    throw new Error('WebRTC 连接已断开');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('WebRTC 发送缓冲区超时，连接可能已中断'));
+    }, timeoutMs);
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      dc.removeEventListener('bufferedamountlow', onLow);
+      dc.removeEventListener('close', onErr);
+      dc.removeEventListener('error', onErr);
+    };
+    const onLow = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      cleanup();
+      reject(new Error('WebRTC 数据通道已中断'));
+    };
+    dc.addEventListener('bufferedamountlow', onLow);
+    dc.addEventListener('close', onErr);
+    dc.addEventListener('error', onErr);
+  });
 }
 
 function getPeerDisplayTitle(peer: Peer): string {
@@ -178,6 +228,17 @@ interface ChatMessage {
   outgoing: boolean;
   sent_at_ms: number;
   attachment?: ChatAttachment | null;
+  read_at_ms?: number | null;
+  send_status?: 'sent' | 'failed';
+}
+
+interface IncomingClipboard {
+  clip_id: string;
+  sender_peer_id: string;
+  sender_name: string;
+  text: string;
+  created_at_ms: number;
+  source?: 'lan' | 'webrtc';
 }
 
 const AVATAR_PRESETS = [
@@ -264,6 +325,77 @@ const SvgSettings = ({ size = 15 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <circle cx="12" cy="12" r="3" />
     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+  </svg>
+);
+const SvgBoltSend = ({ size = 15 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" />
+  </svg>
+);
+const SvgQrViewfinder = ({ size = 15 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M4 8V6a2 2 0 0 1 2-2h2" />
+    <path d="M16 4h2a2 2 0 0 1 2 2v2" />
+    <path d="M4 16v2a2 2 0 0 0 2 2h2" />
+    <path d="M16 20h2a2 2 0 0 0 2-2v-2" />
+    <rect x="8" y="8" width="3" height="3" rx="0.8" />
+    <rect x="13" y="13" width="3" height="3" rx="0.8" />
+  </svg>
+);
+const SvgDisplays = ({ size = 15 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="2" y="4" width="14" height="10" rx="2.5" />
+    <path d="M7 18h4" />
+    <rect x="15" y="10" width="7" height="10" rx="2" />
+  </svg>
+);
+const SvgChatBubble = ({ size = 15 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
+  </svg>
+);
+const SvgGrid = ({ size = 13 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="3" width="7" height="7" rx="1.8" />
+    <rect x="14" y="3" width="7" height="7" rx="1.8" />
+    <rect x="3" y="14" width="7" height="7" rx="1.8" />
+    <rect x="14" y="14" width="7" height="7" rx="1.8" />
+  </svg>
+);
+const SvgList = ({ size = 13 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <line x1="8" y1="6" x2="21" y2="6" />
+    <line x1="8" y1="12" x2="21" y2="12" />
+    <line x1="8" y1="18" x2="21" y2="18" />
+    <circle cx="4" cy="6" r="1" />
+    <circle cx="4" cy="12" r="1" />
+    <circle cx="4" cy="18" r="1" />
+  </svg>
+);
+const SvgEdit = ({ size = 14 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 20h9" />
+    <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+  </svg>
+);
+const SvgTrash = ({ size = 14 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="3 6 5 6 21 6" />
+    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    <path d="M10 11v6M14 11v6" />
+  </svg>
+);
+const SvgAlertCircle = ({ size = 12 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="10" />
+    <line x1="12" y1="8" x2="12" y2="12" />
+    <line x1="12" y1="16" x2="12.01" y2="16" />
+  </svg>
+);
+const SvgRetry = ({ size = 11 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="23 4 23 10 17 10" />
+    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
   </svg>
 );
 
@@ -519,6 +651,7 @@ function parsePairingLink(raw: string): { roomId: string; secretKey: string } | 
 export default function App() {
   const [tab, setTab] = useState<'home' | 'qr' | 'kvm' | 'chat' | 'settings' | 'staging' | 'receiving'>('home');
   const [peers, setPeers] = useState<Peer[]>([]);
+  const peerViewModeSyncedRef = useRef(false);
   const [peerViewMode, setPeerViewMode] = useState<'grid' | 'list'>(() => {
     try {
       return localStorage.getItem('whoosh.desktop.peer_view_mode') === 'list' ? 'list' : 'grid';
@@ -527,12 +660,18 @@ export default function App() {
     }
   });
   const togglePeerViewMode = (mode: 'grid' | 'list') => {
+    peerViewModeSyncedRef.current = true;
     setPeerViewMode(mode);
     try {
       localStorage.setItem('whoosh.desktop.peer_view_mode', mode);
     } catch {
       // ignore
     }
+    void fetch(`${API_BASE}/ipc/cmd_update_desktop_prefs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ peer_view_mode: mode }),
+    }).catch(() => {});
   };
   const [trustedPeers, setTrustedPeers] = useState<Peer[]>([]);
   const [history, setHistory] = useState<TransferItem[]>([]);
@@ -546,6 +685,10 @@ export default function App() {
   const [dndEnabled, setDndEnabled] = useState(false);
   const [encryptFileTransfer, setEncryptFileTransfer] = useState(true);
   const [lanDiscoverable, setLanDiscoverable] = useState(true);
+  const [notifyOnIncomingFile, setNotifyOnIncomingFile] = useState(true);
+  const [autoFocusOnIncomingFile, setAutoFocusOnIncomingFile] = useState(true);
+  const [incomingClipboards, setIncomingClipboards] = useState<IncomingClipboard[]>([]);
+  const [rtcClipboards, setRtcClipboards] = useState<IncomingClipboard[]>([]);
   const [historySelectMode, setHistorySelectMode] = useState(false);
   const [selectedHistoryIds, setSelectedHistoryIds] = useState<string[]>([]);
   const [swipedChatId, setSwipedChatId] = useState('');
@@ -766,6 +909,32 @@ export default function App() {
         }
         if (typeof pRes.data.lan_discoverable === 'boolean') {
           setLanDiscoverable(pRes.data.lan_discoverable);
+        }
+        if (typeof pRes.data.notify_on_incoming_file === 'boolean') {
+          setNotifyOnIncomingFile(pRes.data.notify_on_incoming_file);
+        }
+        if (typeof pRes.data.auto_focus_on_incoming_file === 'boolean') {
+          setAutoFocusOnIncomingFile(pRes.data.auto_focus_on_incoming_file);
+        }
+        if (Array.isArray(pRes.data.incoming_clipboards)) {
+          setIncomingClipboards(
+            (pRes.data.incoming_clipboards as IncomingClipboard[]).map((c) => ({
+              ...c,
+              source: 'lan',
+            })),
+          );
+        }
+        if (
+          !peerViewModeSyncedRef.current &&
+          (pRes.data.peer_view_mode === 'grid' || pRes.data.peer_view_mode === 'list')
+        ) {
+          peerViewModeSyncedRef.current = true;
+          setPeerViewMode(pRes.data.peer_view_mode);
+          try {
+            localStorage.setItem('whoosh.desktop.peer_view_mode', pRes.data.peer_view_mode);
+          } catch {
+            // ignore
+          }
         }
         if (Array.isArray(pRes.data.system_alerts)) {
           for (const item of pRes.data.system_alerts as [number, string][]) {
@@ -1016,6 +1185,20 @@ export default function App() {
       body: JSON.stringify({ all: true }),
     }).then(() => loadAll());
   }, [tab, totalUnread]);
+
+  // When viewing a specific conversation with unseen incoming messages, mark seen & send chat_seen_ack
+  useEffect(() => {
+    if (tab !== 'chat' || !activeChatId) return;
+    const hasUnseen = chatMessages.some(
+      (m) => m.chat_id === activeChatId && !m.outgoing && !m.read_at_ms,
+    );
+    if (!hasUnseen) return;
+    void fetch(`${API_BASE}/ipc/chat.mark_read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: activeChatId }),
+    }).then(() => loadAll());
+  }, [tab, activeChatId, chatMessages]);
 
   // Auto-scroll chat feed to the newest message when entering room or receiving/sending messages
   useEffect(() => {
@@ -1577,6 +1760,8 @@ export default function App() {
           reason?: string;
           encrypted?: boolean;
           senderName?: string;
+          clipId?: string;
+          sentAtMs?: number;
           files?: { name: string; size: number }[];
           name?: string;
           size?: number;
@@ -1648,6 +1833,24 @@ export default function App() {
           }
         } else if (msg.type === 'text' && msg.text) {
           setToast(`收到对端 WebRTC 文本：${msg.text}`);
+        } else if (msg.type === 'clipboard_push' && msg.text) {
+          const item: IncomingClipboard = {
+            clip_id: msg.clipId || `rtc_clip_${Date.now()}`,
+            sender_peer_id: 'webrtc',
+            sender_name: msg.senderName || rtcPeer?.display_name || 'WebRTC 对端',
+            text: msg.text,
+            created_at_ms: msg.sentAtMs || Date.now(),
+            source: 'webrtc',
+          };
+          setRtcClipboards((prev) => [item, ...prev.filter((c) => c.clip_id !== item.clip_id)]);
+          void fetch('/desktop/incoming-alert', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: `收到来自 ${item.sender_name} 的剪切板`,
+              body: item.text.slice(0, 60),
+            }),
+          }).catch(() => {});
         } else if (msg.type === 'file_offer' && msg.offerId && msg.files) {
           if (typeof msg.encrypted === 'boolean' && msg.encrypted !== encryptFileTransferRef.current) {
             dc.send(
@@ -1673,6 +1876,18 @@ export default function App() {
             files: msg.files,
             totalBytes,
           });
+          const summary =
+            msg.files.length === 1
+              ? `${msg.files[0].name} (${formatBytes(msg.files[0].size || 0)})`
+              : `${msg.files[0].name} 等 ${msg.files.length} 项文件`;
+          void fetch('/desktop/incoming-alert', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: `收到来自 ${msg.senderName || 'WebRTC 对端'} 的文件`,
+              body: summary,
+            }),
+          }).catch(() => {});
         } else if (msg.type === 'file_accept' && msg.offerId) {
           if (!msg.accepted && msg.reason === 'encryption_mismatch') {
             showToast('文件加密状态不一致：发送方与接收方需同时开启（或关闭）文件加密', 'error');
@@ -2194,17 +2409,59 @@ export default function App() {
 
   const sendClipboardToTarget = async (peerId?: string) => {
     const resolvedId = peerId || targetPeer || peers.find(isPeerTrusted)?.peer_id || peers[0]?.peer_id;
-    if (!resolvedId) {
-      setToast('当前无在线目标设备，无法发送剪切板');
+    const peerObj = peers.find((p) => p.peer_id === resolvedId);
+    const useWebRtc =
+      !resolvedId && rtcState === 'connected' && dcRef.current?.readyState === 'open';
+    if (!useWebRtc && (!resolvedId || !peerObj || peerObj.online === false)) {
+      showToast('目标设备当前不在线，请确认设备在线后再发送', 'error');
       return;
     }
+
+    let clipFiles: string[] = [];
     let clipText = '';
     try {
       const r = await fetch('/desktop/read-clipboard').then((x) => x.json());
+      if (Array.isArray(r?.files)) {
+        clipFiles = r.files.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0);
+      }
       if (typeof r?.text === 'string') clipText = r.text;
     } catch {
       // ignore
     }
+
+    if (clipFiles.length > 0) {
+      try {
+        if (useWebRtc) {
+          await sendNativePathsViaWebRtc(clipFiles, rtcPeer?.display_name);
+          return;
+        }
+        setSendingBusy(true);
+        setSendProgressText(`检测到剪贴板文件，正在直传 ${clipFiles.length} 项文件…`);
+        setTab('receiving');
+        const res = await fetchJsonWithTimeout(
+          `${API_BASE}/ipc/transfer.send_paths`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target_peer_id: resolvedId, paths: clipFiles }),
+          },
+          35000,
+        );
+        if (res?.success && res.data?.accepted !== false) {
+          showToast(`检测到剪贴板文件，已直传 ${clipFiles.length} 项文件至 ${getPeerDisplayTitle(peerObj!)}`, 'success');
+        } else {
+          showToast(res?.message || '发送剪贴板文件失败或对端拒收', 'error');
+        }
+        await loadAll();
+      } catch (err) {
+        showToast(`发送剪贴板文件失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      } finally {
+        setSendingBusy(false);
+        setSendProgressText('');
+      }
+      return;
+    }
+
     if (!clipText) {
       try {
         clipText = await navigator.clipboard.readText();
@@ -2216,15 +2473,103 @@ export default function App() {
       setToast('系统剪切板当前为空，请先复制内容');
       return;
     }
-    const res = await fetch(`${API_BASE}/ipc/mobile/clipboard.send_current`, {
+    try {
+      if (useWebRtc && dcRef.current?.readyState === 'open') {
+        dcRef.current.send(
+          JSON.stringify({
+            type: 'clipboard_push',
+            clipId: `rtc_clip_${Date.now()}`,
+            senderName: deviceName || 'whoosh! Desktop',
+            text: clipText,
+            sentAtMs: Date.now(),
+          }),
+        );
+        showToast(`已通过 WebRTC 投送剪切板文本 (${clipText.length} 字符)`, 'success');
+        return;
+      }
+      const res = await fetchJsonWithTimeout(
+        `${API_BASE}/ipc/mobile/clipboard.send_current`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target_peer: resolvedId, text: clipText }),
+        },
+        8000,
+      );
+      if (res?.success && res.data?.sent !== false) {
+        setToast(`已将系统剪切板投送至对端 (${clipText.length} 字符)`);
+      } else {
+        showToast(res?.message || '发送剪切板失败，请确认设备在线', 'error');
+      }
+    } catch (err) {
+      showToast(`发送剪切板失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
+  const dismissDesktopClipboard = async (clip: IncomingClipboard) => {
+    if (clip.source === 'webrtc') {
+      setRtcClipboards((prev) => prev.filter((c) => c.clip_id !== clip.clip_id));
+      return;
+    }
+    setIncomingClipboards((prev) => prev.filter((c) => c.clip_id !== clip.clip_id));
+    await fetch(`${API_BASE}/ipc/clipboard.dismiss`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target_peer: resolvedId, text: clipText }),
-    }).then((r) => r.json());
-    if (res?.success && res.data?.sent !== false) {
-      setToast(`已将系统剪切板投送至对端 (${clipText.length} 字符)`);
-    } else {
-      setToast(res?.message || '发送剪切板失败');
+      body: JSON.stringify({ clip_id: clip.clip_id }),
+    }).catch(() => {});
+  };
+
+  const copyDesktopClipboard = async (clip: IncomingClipboard) => {
+    try {
+      await fetch('/desktop/write-clipboard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: clip.text }),
+      });
+    } catch {
+      // ignore
+    }
+    try {
+      await navigator.clipboard.writeText(clip.text);
+    } catch {
+      // ignore
+    }
+    await dismissDesktopClipboard(clip);
+    showToast('已复制到系统剪切板', 'success');
+  };
+
+  const retryDesktopChatMessage = async (m: ChatMessage) => {
+    try {
+      await fetchJsonWithTimeout(
+        `${API_BASE}/ipc/chat.delete_message`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ msg_id: m.msg_id }),
+        },
+        6000,
+      );
+      const res = await fetchJsonWithTimeout(
+        `${API_BASE}/ipc/chat.send`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: m.chat_id,
+            text: m.text,
+            burn_after_read: m.burn_after_read,
+            burn_seconds: m.burn_seconds || 30,
+          }),
+        },
+        12000,
+      );
+      if (!res?.success) {
+        showToast(res?.message || '重发失败，请检查对端设备连接状态', 'error');
+      }
+      await loadAll();
+    } catch (err) {
+      showToast(`重发失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      await loadAll();
     }
   };
 
@@ -2269,8 +2614,8 @@ export default function App() {
     }
     setTargetPeer(peer.peer_id);
     setSendMode('lan');
-    const x = rect ? Math.min(Math.max(16, rect.left + rect.width / 2 - 124), window.innerWidth - 264) : window.innerWidth / 2 - 124;
-    const y = rect ? Math.min(rect.bottom + 8, window.innerHeight - 150) : window.innerHeight / 2 - 70;
+    const x = rect ? Math.min(Math.max(16, rect.left + rect.width / 2 - 159), window.innerWidth - 334) : window.innerWidth / 2 - 159;
+    const y = rect ? Math.min(rect.bottom + 8, window.innerHeight - 175) : window.innerHeight / 2 - 80;
     setActionBubble({
       source: 'peer',
       peerId: peer.peer_id,
@@ -2352,18 +2697,22 @@ export default function App() {
       setTab('receiving');
     }
 
-    const startRes = await fetch(`${API_BASE}/ipc/transfer.stream.start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        target_peer_id: peerId,
-        chat_attachment: chatAttachment,
-        files: files.map((f) => ({
-          file_name: f.name,
-          size_bytes: f.size,
-        })),
-      }),
-    }).then((r) => r.json());
+    const startRes = await fetchJsonWithTimeout(
+      `${API_BASE}/ipc/transfer.stream.start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_peer_id: peerId,
+          chat_attachment: chatAttachment,
+          files: files.map((f) => ({
+            file_name: f.name,
+            size_bytes: f.size,
+          })),
+        }),
+      },
+      35000,
+    );
 
     if (!startRes.success) {
       setActiveReceive((prev) =>
@@ -2430,14 +2779,18 @@ export default function App() {
         sentSoFar += offset;
 
         if (file.size === 0 && offset === 0) {
-          const emptyRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
-            method: 'POST',
-            headers: {
-              'x-offer-id': offerId,
-              'x-item-id': String(itemId),
+          const emptyRes = await fetchJsonWithTimeout(
+            `${API_BASE}/ipc/transfer.stream.chunk`,
+            {
+              method: 'POST',
+              headers: {
+                'x-offer-id': offerId,
+                'x-item-id': String(itemId),
+              },
+              body: new ArrayBuffer(0),
             },
-            body: new ArrayBuffer(0),
-          }).then((r) => r.json());
+            15000,
+          );
           if (!emptyRes.success) {
             throw new Error(emptyRes.message || '发送分片失败');
           }
@@ -2450,14 +2803,18 @@ export default function App() {
           }
           const end = Math.min(offset + SLICE_SIZE, file.size);
           const ab = await file.slice(offset, end).arrayBuffer();
-          const chunkRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
-            method: 'POST',
-            headers: {
-              'x-offer-id': offerId,
-              'x-item-id': String(itemId),
+          const chunkRes = await fetchJsonWithTimeout(
+            `${API_BASE}/ipc/transfer.stream.chunk`,
+            {
+              method: 'POST',
+              headers: {
+                'x-offer-id': offerId,
+                'x-item-id': String(itemId),
+              },
+              body: ab,
             },
-            body: ab,
-          }).then((r) => r.json());
+            15000,
+          );
           if (!chunkRes.success) {
             throw new Error(chunkRes.message || '发送分片失败');
           }
@@ -2485,11 +2842,15 @@ export default function App() {
         }
       }
 
-      const finishRes = await fetch(`${API_BASE}/ipc/transfer.stream.finish`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ offer_id: offerId }),
-      }).then((r) => r.json());
+      const finishRes = await fetchJsonWithTimeout(
+        `${API_BASE}/ipc/transfer.stream.finish`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ offer_id: offerId }),
+        },
+        15000,
+      );
       if (!finishRes.success) {
         throw new Error(finishRes.message || '完成传输确认失败');
       }
@@ -2615,13 +2976,7 @@ export default function App() {
             throw new Error('已取消发送');
           }
           if (dc.bufferedAmount > HIGH_WATERMARK) {
-            await new Promise<void>((resolve) => {
-              const onLow = () => {
-                dc.removeEventListener('bufferedamountlow', onLow);
-                resolve();
-              };
-              dc.addEventListener('bufferedamountlow', onLow);
-            });
+            await waitForDcDrain(dc, 15000);
           }
           const buf = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
           dc.send(buf);
@@ -2769,13 +3124,7 @@ export default function App() {
             throw new Error('已取消发送');
           }
           if (dc.bufferedAmount > HIGH_WATERMARK) {
-            await new Promise<void>((resolve) => {
-              const onLow = () => {
-                dc.removeEventListener('bufferedamountlow', onLow);
-                resolve();
-              };
-              dc.addEventListener('bufferedamountlow', onLow);
-            });
+            await waitForDcDrain(dc, 15000);
           }
           const resp = await fetch(`${API_BASE}/ipc/native.read_path_chunk`, {
             method: 'POST',
@@ -3174,8 +3523,8 @@ export default function App() {
     // LAN transfer
     const recipientId = targetPeer || peers.find(isPeerTrusted)?.peer_id || peers[0]?.peer_id;
     const recipientObj = peers.find((p) => p.peer_id === recipientId);
-    if (!recipientObj) {
-      setToast('当前无在线目标设备');
+    if (!recipientObj || recipientObj.online === false) {
+      showToast('目标设备当前不在线，请确认设备在线后再发送', 'error');
       return;
     }
     if (!isPeerTrusted(recipientObj)) {
@@ -3410,19 +3759,19 @@ export default function App() {
               </div>
             )}
             <button type="button" className="action-bubble-btn" onClick={() => handleActionBubbleSelect('folder')}>
-              <span className="clay-icon-badge periwinkle"><SvgFolder size={17} /></span>
+              <span className="clay-icon-badge periwinkle"><SvgFolder size={22} /></span>
               <span>文件夹</span>
             </button>
             <button type="button" className="action-bubble-btn" onClick={() => handleActionBubbleSelect('file')}>
-              <span className="clay-icon-badge mint"><SvgFile size={17} /></span>
+              <span className="clay-icon-badge mint"><SvgFile size={22} /></span>
               <span>文件</span>
             </button>
             <button type="button" className="action-bubble-btn" onClick={() => handleActionBubbleSelect('text')}>
-              <span className="clay-icon-badge sakura"><SvgChat size={17} /></span>
+              <span className="clay-icon-badge sakura"><SvgChat size={22} /></span>
               <span>文本聊天</span>
             </button>
             <button type="button" className="action-bubble-btn" onClick={() => handleActionBubbleSelect('clipboard')}>
-              <span className="clay-icon-badge butter"><SvgClipboard size={17} /></span>
+              <span className="clay-icon-badge butter"><SvgClipboard size={22} /></span>
               <span>剪切板</span>
             </button>
           </div>
@@ -3461,7 +3810,10 @@ export default function App() {
                 setRemarkInput(target.remark || '');
               }}
             >
-              <span>编辑备注</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <SvgEdit size={14} />
+                编辑备注
+              </span>
             </button>
             {(!peerContextMenu.isOnline ||
               trustedPeers.some((tp) => tp.peer_id === peerContextMenu.peer.peer_id)) && (
@@ -3471,12 +3823,79 @@ export default function App() {
                 data-testid="desk-ctx-delete-peer"
                 onClick={() => void deletePeerById(peerContextMenu.peer)}
               >
-                <span>删除设备</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <SvgTrash size={14} />
+                  删除设备
+                </span>
               </button>
             )}
           </div>
         </div>
       )}
+
+      {(() => {
+        const activeClip = rtcClipboards[0] || incomingClipboards[0];
+        if (!activeClip) return null;
+        return (
+          <div
+            className="modal-backdrop"
+            style={{ zIndex: 120 }}
+            data-testid="desk-incoming-clipboard-modal"
+          >
+            <div className="modal-panel" style={{ maxWidth: 460 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+                <span className="clay-icon-badge butter" style={{ width: 38, height: 38 }}>
+                  <SvgClipboard size={19} />
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <h3 style={{ margin: 0, fontSize: 16 }}>收到剪切板文本</h3>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                    来自 {activeClip.sender_name}
+                  </div>
+                </div>
+              </div>
+              <pre
+                className="selectable-text"
+                data-testid="desk-incoming-clipboard-text"
+                style={{
+                  margin: '0 0 16px',
+                  padding: '12px 14px',
+                  borderRadius: 16,
+                  background: '#f3f5fa',
+                  maxHeight: 240,
+                  overflowY: 'auto',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  fontFamily: 'inherit',
+                  fontSize: 13.5,
+                  lineHeight: 1.55,
+                  color: 'var(--ink)',
+                }}
+              >
+                {activeClip.text}
+              </pre>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  data-testid="desk-clipboard-close-btn"
+                  onClick={() => void dismissDesktopClipboard(activeClip)}
+                >
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  data-testid="desk-clipboard-copy-btn"
+                  onClick={() => void copyDesktopClipboard(activeClip)}
+                >
+                  复制
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {rtcPinModal && (
         <div className="modal-backdrop" data-testid="desk-rtc-tofu-modal">
@@ -3871,7 +4290,7 @@ export default function App() {
                       <span className="peer-3d-box" style={{ width: 54, height: 54, borderRadius: 16 }}>
                         <img
                           className="peer-3d-thumb"
-                          src={getPeerImageSrc(target.deviceType)}
+                          src={getPeerImageSrc(target.deviceType, target.displayName)}
                           alt={target.displayName}
                         />
                         <span className="peer-dot" />
@@ -4377,21 +4796,28 @@ export default function App() {
                           className={`view-seg-btn ${peerViewMode === 'grid' ? 'active' : ''}`}
                           onClick={() => togglePeerViewMode('grid')}
                         >
-                          宫格
+                          <SvgGrid size={12} />
+                          <span>宫格</span>
                         </button>
                         <button
                           type="button"
                           className={`view-seg-btn ${peerViewMode === 'list' ? 'active' : ''}`}
                           onClick={() => togglePeerViewMode('list')}
                         >
-                          列表
+                          <SvgList size={12} />
+                          <span>列表</span>
                         </button>
                       </div>
                     </div>
                     {displayPeers.length === 0 ? (
                       <div style={{ textAlign: 'center', padding: 24, color: 'var(--muted)' }}>
+                        <img
+                          src="/assets/glass/empty_radar.png"
+                          alt=""
+                          style={{ width: 68, height: 68, objectFit: 'contain', marginBottom: 8 }}
+                        />
                         {lanDiscoverable ? (
-                          '正在监听 UDP 45888 局域网信标…'
+                          <div>正在监听 UDP 45888 局域网信标…</div>
                         ) : (
                           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
                             <div>已关闭「允许被局域网发现」，当前仅可通过二维码或邀请链接查看和连接设备。</div>
@@ -4456,7 +4882,7 @@ export default function App() {
                                 <span className="peer-3d-box">
                                   <img
                                     className="peer-3d-thumb"
-                                    src={getPeerImageSrc(p.device_type)}
+                                    src={getPeerImageSrc(p.device_type, p.display_name)}
                                     alt={label}
                                   />
                                   <span className="peer-dot" />
@@ -5877,24 +6303,29 @@ export default function App() {
                 if (!txt) return;
                 setShowEmojiPicker(false);
                 try {
-                  const res = await fetch(`${API_BASE}/ipc/chat.send`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      chat_id: activeConv.chat_id,
-                      text: txt,
-                      burn_after_read: burnMode,
-                      burn_seconds: burnSeconds,
-                    }),
-                  }).then((r) => r.json());
+                  const res = await fetchJsonWithTimeout(
+                    `${API_BASE}/ipc/chat.send`,
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        chat_id: activeConv.chat_id,
+                        text: txt,
+                        burn_after_read: burnMode,
+                        burn_seconds: burnSeconds,
+                      }),
+                    },
+                    12000,
+                  );
+                  setChatInput('');
                   if (!res?.success) {
                     showToast(res?.message || '发送失败，请检查对端设备连接状态', 'error');
-                    return;
                   }
-                  setChatInput('');
                   await loadAll();
                 } catch (err) {
+                  setChatInput('');
                   showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+                  await loadAll();
                 }
               };
 
@@ -6126,6 +6557,80 @@ export default function App() {
                                         : `阅后 ${m.burn_seconds}s 自焚`}
                                     </span>
                                   </div>
+                                )}
+                              </div>
+                            )}
+                            {m.outgoing && (
+                              <div
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  fontSize: 10,
+                                  color: 'var(--muted)',
+                                  marginTop: 3,
+                                }}
+                              >
+                                <span>
+                                  {new Date(m.sent_at_ms).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                                {m.send_status === 'failed' ? (
+                                  <button
+                                    type="button"
+                                    data-testid="desk-msg-failed"
+                                    title="点击重新发送"
+                                    onClick={() => void retryDesktopChatMessage(m)}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      padding: '2px 7px',
+                                      borderRadius: 9999,
+                                      border: 'none',
+                                      background: 'rgba(239, 68, 68, 0.14)',
+                                      color: '#DC2626',
+                                      fontSize: 10,
+                                      fontWeight: 700,
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <SvgAlertCircle size={11} />
+                                    <span>发送失败 · 重发</span>
+                                    <SvgRetry size={10} />
+                                  </button>
+                                ) : (
+                                  <span
+                                    data-testid="desk-msg-tick"
+                                    title={m.read_at_ms ? '对方已阅读' : '已发送'}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 3,
+                                      fontSize: 10.5,
+                                      fontWeight: m.read_at_ms ? 700 : 600,
+                                      color: m.read_at_ms ? '#6C5CE7' : '#64748B',
+                                    }}
+                                  >
+                                    {m.read_at_ms ? (
+                                      <>
+                                        <svg width="14" height="11" viewBox="0 0 20 14" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                                          <polyline points="1 7.5 4.8 11.2 11.5 3.2" />
+                                          <polyline points="7.5 7.5 11.3 11.2 18.5 3.2" />
+                                        </svg>
+                                        <span>已阅读</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <svg width="11" height="11" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                                          <polyline points="2 7.5 5.5 11 12 3.2" />
+                                        </svg>
+                                        <span>已发送</span>
+                                      </>
+                                    )}
+                                  </span>
                                 )}
                               </div>
                             )}
@@ -6502,6 +7007,8 @@ export default function App() {
                   save_dir: saveDir,
                   encrypt_file_transfer: encryptFileTransfer,
                   lan_discoverable: lanDiscoverable,
+                  notify_on_incoming_file: notifyOnIncomingFile,
+                  auto_focus_on_incoming_file: autoFocusOnIncomingFile,
                 }),
               });
               setToast('设置已保存');
@@ -6599,6 +7106,94 @@ export default function App() {
             </button>
           </div>
 
+          <div
+            style={{
+              marginTop: 10,
+              background: '#fff',
+              borderRadius: 16,
+              padding: '12px 14px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 12,
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>收到文件时发送消息通知</div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                当收到附近设备发来的文件或剪切板时，发送系统桌面通知提醒
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="desk-incoming-notify-toggle"
+              className={`usb-switch-pill ${notifyOnIncomingFile ? 'active' : ''}`}
+              onClick={async () => {
+                const next = !notifyOnIncomingFile;
+                setNotifyOnIncomingFile(next);
+                await fetch(`${API_BASE}/ipc/cmd_update_desktop_prefs`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ notify_on_incoming_file: next }),
+                });
+                await loadAll();
+                showToast(
+                  next ? '已开启收到文件消息通知' : '已关闭收到文件消息通知',
+                  'info',
+                );
+              }}
+            >
+              <span>{notifyOnIncomingFile ? '已开启' : '已关闭'}</span>
+              <span className="usb-switch-track">
+                <span className="usb-switch-thumb" />
+              </span>
+            </button>
+          </div>
+
+          <div
+            style={{
+              marginTop: 10,
+              background: '#fff',
+              borderRadius: 16,
+              padding: '12px 14px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 12,
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>收到文件时自动窗口置顶</div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                收到对端发送请求时自动唤起并置顶 Whoosh! 窗口方便点击接收（可在关闭后保持后台静默）
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="desk-incoming-autofocus-toggle"
+              className={`usb-switch-pill ${autoFocusOnIncomingFile ? 'active' : ''}`}
+              onClick={async () => {
+                const next = !autoFocusOnIncomingFile;
+                setAutoFocusOnIncomingFile(next);
+                await fetch(`${API_BASE}/ipc/cmd_update_desktop_prefs`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ auto_focus_on_incoming_file: next }),
+                });
+                await loadAll();
+                showToast(
+                  next ? '已开启收到文件自动窗口置顶' : '已关闭收到文件自动窗口置顶',
+                  'info',
+                );
+              }}
+            >
+              <span>{autoFocusOnIncomingFile ? '已开启' : '已关闭'}</span>
+              <span className="usb-switch-track">
+                <span className="usb-switch-thumb" />
+              </span>
+            </button>
+          </div>
+
           <hr style={{ border: 'none', borderTop: '1px solid rgba(30,36,56,0.08)', margin: '18px 0' }} />
           <h3 style={{ marginTop: 0 }}>已信任设备与唯一标识备注 ({trustedPeers.length})</h3>
           <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 0 }}>
@@ -6638,7 +7233,7 @@ export default function App() {
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                     <span className="peer-3d-box" style={{ width: 38, height: 38, borderRadius: 12 }}>
-                      <img className="peer-3d-thumb" src={getPeerImageSrc(tp.device_type)} alt={tp.display_name} />
+                      <img className="peer-3d-thumb" src={getPeerImageSrc(tp.device_type, tp.display_name)} alt={tp.display_name} />
                       <span className="peer-dot" />
                     </span>
                     <div style={{ minWidth: 0 }}>
@@ -6719,7 +7314,7 @@ export default function App() {
       {tab !== 'settings' && (
         <nav className="desk-dock">
           <button className={`dock-tab ${tab === 'home' ? 'active' : ''}`} onClick={() => setTab('home')}>
-            快传
+            <span className="dock-tab-inner"><SvgBoltSend size={15} /><span>快传</span></span>
           </button>
           <button
             className={`dock-tab ${tab === 'qr' ? 'active' : ''}`}
@@ -6730,7 +7325,7 @@ export default function App() {
               }
             }}
           >
-            扫码
+            <span className="dock-tab-inner"><SvgQrViewfinder size={15} /><span>扫码</span></span>
           </button>
           <button
             type="button"
@@ -6743,8 +7338,8 @@ export default function App() {
                   ? null
                   : {
                       source: 'fab',
-                      x: window.innerWidth / 2 - 124,
-                      y: window.innerHeight - 180,
+                      x: window.innerWidth / 2 - 159,
+                      y: window.innerHeight - 196,
                     },
               )
             }
@@ -6754,10 +7349,10 @@ export default function App() {
             </svg>
           </button>
           <button className={`dock-tab ${tab === 'kvm' ? 'active' : ''}`} onClick={() => setTab('kvm')}>
-            跨屏
+            <span className="dock-tab-inner"><SvgDisplays size={15} /><span>跨屏</span></span>
           </button>
           <button className={`dock-tab ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-            聊天
+            <span className="dock-tab-inner"><SvgChatBubble size={15} /><span>聊天</span></span>
             {totalUnread > 0 && <span className="unread-badge">{totalUnread}</span>}
           </button>
         </nav>

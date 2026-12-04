@@ -64,6 +64,14 @@ fn default_lan_discoverable() -> bool {
     true
 }
 
+fn default_peer_view_mode() -> String {
+    "grid".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPrefs {
     pub device_name: String,
@@ -77,6 +85,12 @@ pub struct DesktopPrefs {
     pub encrypt_file_transfer: bool,
     #[serde(default = "default_lan_discoverable")]
     pub lan_discoverable: bool,
+    #[serde(default = "default_peer_view_mode")]
+    pub peer_view_mode: String,
+    #[serde(default = "default_true")]
+    pub notify_on_incoming_file: bool,
+    #[serde(default = "default_true")]
+    pub auto_focus_on_incoming_file: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,12 +196,19 @@ impl WhooshStore {
               burned INTEGER NOT NULL DEFAULT 0,
               outgoing INTEGER NOT NULL DEFAULT 0,
               sent_at_ms INTEGER NOT NULL,
-              attachment_json TEXT
+              attachment_json TEXT,
+              read_at_ms INTEGER,
+              send_status TEXT NOT NULL DEFAULT 'sent'
             );
             "#,
         )
         .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
         let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN attachment_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN read_at_ms INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE chat_messages ADD COLUMN send_status TEXT NOT NULL DEFAULT 'sent'",
+            [],
+        );
 
         let has_id: i64 = conn
             .query_row(
@@ -225,6 +246,9 @@ impl WhooshStore {
                 default_target_device: String::new(),
                 encrypt_file_transfer: true,
                 lan_discoverable: true,
+                peer_view_mode: "grid".to_string(),
+                notify_on_incoming_file: true,
+                auto_focus_on_incoming_file: true,
             };
             let json = serde_json::to_string(&prefs).unwrap();
             conn.execute(

@@ -4,10 +4,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [ ! -f "apps/desktop/dist/index.html" ]; then
-  echo ">>> Building apps/desktop frontend..."
-  (cd apps/desktop && npm install && npm run build)
-fi
+echo ">>> Cleaning & building apps/desktop frontend..."
+rm -rf apps/desktop/dist
+(
+  cd apps/desktop
+  if [ ! -d "node_modules" ]; then
+    npm install
+  fi
+  npm run build
+)
+
+test -f "apps/desktop/dist/index.html" || {
+  echo "ERROR: apps/desktop/dist/index.html missing after frontend build" >&2
+  exit 1
+}
 
 echo ">>> Building whoosh-desktop (release)..."
 cargo build --release -p whoosh-desktop

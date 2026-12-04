@@ -3,12 +3,18 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $RootDir
 
-if (-not (Test-Path "apps\desktop\dist\index.html")) {
-    Write-Host ">>> Building apps/desktop frontend..."
-    Push-Location "apps\desktop"
+Write-Host ">>> Cleaning & building apps/desktop frontend..."
+if (Test-Path "apps\desktop\dist") {
+    Remove-Item -Recurse -Force "apps\desktop\dist"
+}
+Push-Location "apps\desktop"
+if (-not (Test-Path "node_modules")) {
     npm install
-    npm run build
-    Pop-Location
+}
+npm run build
+Pop-Location
+if (-not (Test-Path "apps\desktop\dist\index.html")) {
+    throw "apps\desktop\dist\index.html missing after frontend build"
 }
 
 Write-Host ">>> Building whoosh-desktop.exe (release)..."

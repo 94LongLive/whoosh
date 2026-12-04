@@ -6,13 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::State;
+use axum::http::{header, HeaderValue, Request};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
@@ -33,10 +37,86 @@ enum DesktopUserEvent {
         x: i32,
         y: i32,
     },
+    BringToFront,
+    ReleaseTopmost,
 }
 
 struct DesktopRuntimeState {
     core: Arc<WhooshCoreNode>,
+    loop_proxy: EventLoopProxy<DesktopUserEvent>,
+}
+
+fn send_native_os_notification(title: &str, body: &str) {
+    let t = title.to_string();
+    let b = body.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    &t,
+                    &b,
+                ])
+                .output();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args([&t, &b])
+                .output();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let esc_t = t.replace('\'', "''");
+            let esc_b = b.replace('\'', "''");
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(4000, '{esc_t}', '{esc_b}', [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 4200; $n.Dispose()"
+            );
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+                .output();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        let _ = (t, b);
+    });
+}
+
+fn trigger_desktop_alert_behavior(
+    store: &WhooshStore,
+    loop_proxy: &EventLoopProxy<DesktopUserEvent>,
+    title: &str,
+    body: &str,
+) {
+    let prefs = store.get_prefs().ok();
+    let dnd = prefs.as_ref().map(|p| p.dnd_enabled).unwrap_or(false);
+    if dnd {
+        return;
+    }
+    let notify = prefs
+        .as_ref()
+        .map(|p| p.notify_on_incoming_file)
+        .unwrap_or(true);
+    let auto_focus = prefs
+        .as_ref()
+        .map(|p| p.auto_focus_on_incoming_file)
+        .unwrap_or(true);
+    if notify {
+        send_native_os_notification(title, body);
+    }
+    if auto_focus {
+        let _ = loop_proxy.send_event(DesktopUserEvent::BringToFront);
+        let release_proxy = loop_proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2500));
+            let _ = release_proxy.send_event(DesktopUserEvent::ReleaseTopmost);
+        });
+    }
 }
 
 fn resolve_dist_dir() -> PathBuf {
@@ -82,8 +162,17 @@ fn create_brand_tray_icon() -> Option<TrayIconImage> {
     TrayIconImage::from_rgba(rgba, 32, 32).ok()
 }
 
-fn spawn_backend_threads() {
-    std::thread::spawn(|| {
+async fn no_cache_middleware(req: Request<Body>, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    res
+}
+
+fn spawn_backend_threads(loop_proxy: EventLoopProxy<DesktopUserEvent>) {
+    std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -123,7 +212,21 @@ fn spawn_backend_threads() {
                 }
             };
 
-            let state = Arc::new(DesktopRuntimeState { core });
+            let hook_store = store.clone();
+            let hook_proxy = loop_proxy.clone();
+            core.set_desktop_alert_hook(Arc::new(move |alert| {
+                trigger_desktop_alert_behavior(
+                    &hook_store,
+                    &hook_proxy,
+                    &alert.title,
+                    &alert.body,
+                );
+            }));
+
+            let state = Arc::new(DesktopRuntimeState {
+                core,
+                loop_proxy: loop_proxy.clone(),
+            });
             let dist_dir = resolve_dist_dir();
             tracing::info!(dist_dir = %dist_dir.display(), "serving whoosh! Desktop UI");
 
@@ -133,8 +236,11 @@ fn spawn_backend_threads() {
                 .route("/desktop/pick-folder", get(pick_folder_handler))
                 .route("/desktop/pick-files", get(pick_files_handler))
                 .route("/desktop/read-clipboard", get(read_clipboard_handler))
+                .route("/desktop/write-clipboard", post(write_clipboard_handler))
+                .route("/desktop/incoming-alert", post(incoming_alert_handler))
                 .nest_service("/", ServeDir::new(dist_dir))
                 .with_state(state)
+                .layer(middleware::from_fn(no_cache_middleware))
                 .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any));
 
             let ui_addr: SocketAddr = "127.0.0.1:14200".parse().unwrap();
@@ -155,11 +261,10 @@ fn main() {
         )
         .init();
 
-    spawn_backend_threads();
-    wait_for_local_ui_server("127.0.0.1:14200", Duration::from_secs(3));
-
     let event_loop = EventLoopBuilder::<DesktopUserEvent>::with_user_event().build();
     let loop_proxy = event_loop.create_proxy();
+    spawn_backend_threads(event_loop.create_proxy());
+    wait_for_local_ui_server("127.0.0.1:14200", Duration::from_secs(3));
     let window = WindowBuilder::new()
         .with_title("whoosh!")
         .with_inner_size(LogicalSize::new(1140.0, 760.0))
@@ -500,6 +605,15 @@ fn main() {
                     "window.dispatchEvent(new CustomEvent('whoosh-file-drag', {{ detail: {detail} }}));"
                 ));
             }
+            Event::UserEvent(DesktopUserEvent::BringToFront) => {
+                window.set_minimized(false);
+                window.set_visible(true);
+                window.set_always_on_top(true);
+                window.set_focus();
+            }
+            Event::UserEvent(DesktopUserEvent::ReleaseTopmost) => {
+                window.set_always_on_top(false);
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -582,13 +696,28 @@ async fn pick_files_handler() -> Json<Value> {
 }
 
 async fn read_clipboard_handler() -> Json<Value> {
-    let text: String;
+    let files: Vec<String>;
+    let mut text = String::new();
     #[cfg(target_os = "macos")]
     {
-        text = whoosh_kvm::pasteboard::read_general_clipboard_text();
+        let mut found_files: Vec<String> = whoosh_kvm::pasteboard::read_general_clipboard_files()
+            .into_iter()
+            .filter_map(|p| p.to_str().map(|s| s.to_string()))
+            .collect();
+        if found_files.is_empty() {
+            text = whoosh_kvm::pasteboard::read_general_clipboard_text();
+            if text.trim().is_empty() {
+                found_files = whoosh_kvm::pasteboard::read_general_clipboard_png()
+                    .into_iter()
+                    .filter_map(|p| p.to_str().map(|s| s.to_string()))
+                    .collect();
+            }
+        }
+        files = found_files;
     }
     #[cfg(target_os = "linux")]
     {
+        files = Vec::new();
         text = std::process::Command::new("xclip")
             .args(["-o", "-selection", "clipboard"])
             .output()
@@ -599,17 +728,88 @@ async fn read_clipboard_handler() -> Json<Value> {
     }
     #[cfg(target_os = "windows")]
     {
-        text = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        files = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Sta",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { [System.Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { $_ } }",
+            ])
             .output()
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && std::path::Path::new(l).exists())
+                    .collect()
+            })
             .unwrap_or_default();
+        if files.is_empty() {
+            text = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+                .unwrap_or_default();
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        text = String::new();
+        files = Vec::new();
     }
-    Json(json!({ "text": text }))
+    Json(json!({ "files": files, "text": text }))
+}
+
+async fn write_clipboard_handler(Json(body): Json<Value>) -> Json<Value> {
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    #[cfg(target_os = "macos")]
+    let copied = whoosh_kvm::pasteboard::write_general_clipboard_text(text);
+    #[cfg(target_os = "windows")]
+    let copied = {
+        let mut ok = false;
+        if let Ok(mut child) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "$input | Set-Clipboard"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        }
+        ok
+    };
+    #[cfg(target_os = "linux")]
+    let copied = {
+        let mut ok = false;
+        if let Ok(mut child) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        }
+        ok
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let copied = false;
+    Json(json!({ "copied": copied }))
+}
+
+async fn incoming_alert_handler(
+    State(state): State<Arc<DesktopRuntimeState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Whoosh!");
+    let msg_body = body.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    trigger_desktop_alert_behavior(&state.core.store, &state.loop_proxy, title, msg_body);
+    Json(json!({ "ok": true }))
 }

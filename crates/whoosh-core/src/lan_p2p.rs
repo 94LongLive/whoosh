@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
@@ -32,6 +32,22 @@ pub struct LiveDiscoveredPeer {
     pub device: PeerDevice,
     pub last_seen: Instant,
     pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingClipboardView {
+    pub clip_id: String,
+    pub sender_peer_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopIncomingAlert {
+    pub title: String,
+    pub body: String,
+    pub is_file: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +305,10 @@ pub struct WhooshCoreNode {
     pub kvm_last_remote_cb_change: AtomicI64,
     pub kvm_drop_trigger_fn:
         Mutex<Option<Arc<dyn Fn(&[std::path::PathBuf], Option<(i16, i16)>) + Send + Sync>>>,
+    pub incoming_clipboards: Mutex<VecDeque<IncomingClipboardView>>,
+    pub desktop_alert_hook: Mutex<Option<Arc<dyn Fn(DesktopIncomingAlert) + Send + Sync>>>,
+    pub known_direct_peers: Arc<DashMap<String, PeerDevice>>,
+    pub probe_failures: Arc<DashMap<String, u8>>,
     pub mdns_state: Mutex<Option<(mdns_sd::ServiceDaemon, Option<String>)>>,
 }
 
@@ -369,6 +389,26 @@ impl WhooshCoreNode {
         };
         let tcp_port = listener.local_addr()?.port();
 
+        let known_direct_peers = Arc::new(DashMap::new());
+        if let Ok(Some(saved_pinned)) = store.get_kv_json::<Vec<PeerDevice>>("pinned_direct_peers") {
+            for p in saved_pinned {
+                if !p.peer_id.is_empty() && !p.ip_addr.is_empty() && p.tcp_port > 0 {
+                    known_direct_peers.insert(p.peer_id.clone(), p);
+                }
+            }
+        }
+        if let Ok(trusted) = store.list_trusted_peers() {
+            for p in trusted {
+                if !p.peer_id.is_empty()
+                    && !p.ip_addr.is_empty()
+                    && p.tcp_port > 0
+                    && p.transport != TransportKind::UsbDirect
+                {
+                    known_direct_peers.entry(p.peer_id.clone()).or_insert(p);
+                }
+            }
+        }
+
         let node = Arc::new(Self {
             store,
             live_peers: Arc::new(DashMap::new()),
@@ -400,6 +440,10 @@ impl WhooshCoreNode {
             kvm_last_local_cb_change: AtomicI64::new(-1),
             kvm_last_remote_cb_change: AtomicI64::new(-1),
             kvm_drop_trigger_fn: Mutex::new(None),
+            incoming_clipboards: Mutex::new(VecDeque::new()),
+            desktop_alert_hook: Mutex::new(None),
+            known_direct_peers,
+            probe_failures: Arc::new(DashMap::new()),
             mdns_state: Mutex::new(None),
         });
 
@@ -428,6 +472,7 @@ impl WhooshCoreNode {
             node.spawn_udp_discovery();
             node.spawn_mdns_discovery();
         }
+        node.spawn_peer_reachability_monitor();
 
         info!(tcp_port, http_port, "whoosh-core live P2P runtime started");
         Ok(node)
@@ -679,15 +724,51 @@ impl WhooshCoreNode {
         let deleted = self.store.delete_trusted_peer(peer_id)?;
         let _ = self.set_kvm_peer_trusted(peer_id, false);
         self.peer_errors.remove(peer_id);
+        self.probe_failures.remove(peer_id);
+        let removed_known = self.known_direct_peers.remove(peer_id).is_some();
+        if removed_known {
+            self.persist_known_direct_peers();
+        }
         let is_usb_active = self
             .live_peers
             .get(peer_id)
             .map(|e| e.device.transport == TransportKind::UsbDirect)
             .unwrap_or(false);
-        if !is_usb_active {
-            self.live_peers.remove(peer_id);
-        }
-        Ok(deleted)
+        let removed_live = if !is_usb_active {
+            self.live_peers.remove(peer_id).is_some()
+        } else {
+            false
+        };
+        Ok(deleted || removed_known || removed_live)
+    }
+
+    fn persist_known_direct_peers(&self) {
+        let list: Vec<PeerDevice> = self
+            .known_direct_peers
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        let _ = self.store.put_kv_json("pinned_direct_peers", &list);
+    }
+
+    pub fn list_offline_known_peers(&self) -> Vec<PeerDevice> {
+        let remarks = self.store.get_peer_remarks();
+        self.known_direct_peers
+            .iter()
+            .filter(|e| !self.live_peers.contains_key(e.key()))
+            .map(|e| {
+                let mut dev = e.value().clone();
+                if let Ok(Some(tl)) = self.store.get_peer_trust(&dev.peer_id) {
+                    dev.trust_level = tl;
+                }
+                if let Some(r) = remarks.get(&dev.peer_id) {
+                    dev.remark = r.clone();
+                }
+                dev.online = false;
+                dev.network_hint = "中断 · 不在线（上线后自动重连）".to_string();
+                dev
+            })
+            .collect()
     }
 
     fn insert_peer_internal(
@@ -711,9 +792,19 @@ impl WhooshCoreNode {
             }
         }
         let existing = self.live_peers.get(&pkt.peer_id);
-        let was_pinned = existing.as_ref().map(|e| e.pinned).unwrap_or(false);
+        let was_pinned = existing.as_ref().map(|e| e.pinned).unwrap_or(false)
+            || self.known_direct_peers.contains_key(&pkt.peer_id);
         if pkt.tcp_port == 0 {
-            if let Some(prev_port) = existing.as_ref().map(|e| e.device.tcp_port).filter(|p| *p > 0)
+            if let Some(prev_port) = existing
+                .as_ref()
+                .map(|e| e.device.tcp_port)
+                .filter(|p| *p > 0)
+                .or_else(|| {
+                    self.known_direct_peers
+                        .get(&pkt.peer_id)
+                        .map(|e| e.tcp_port)
+                        .filter(|p| *p > 0)
+                })
             {
                 pkt.tcp_port = prev_port;
             }
@@ -810,6 +901,11 @@ impl WhooshCoreNode {
         if auto_trust_permanent && trust == TrustLevel::TrustedPermanent {
             let _ = self.store.upsert_trusted_peer(&dev);
         }
+        if is_pinned && !dev.ip_addr.is_empty() && dev.tcp_port > 0 {
+            self.known_direct_peers.insert(pkt.peer_id.clone(), dev.clone());
+            self.persist_known_direct_peers();
+        }
+        self.probe_failures.remove(&pkt.peer_id);
         self.live_peers.insert(
             pkt.peer_id,
             LiveDiscoveredPeer {
@@ -1298,8 +1394,10 @@ impl WhooshCoreNode {
                                             }
                                         } else if inner_kind == "usb_bye" {
                                             break;
-                                        } else if matches!(inner_kind, "chat_msg" | "chat_group_invite" | "chat_read_ack") {
+                                        } else if matches!(inner_kind, "chat_msg" | "chat_group_invite" | "chat_read_ack" | "chat_seen_ack") {
                                             self.handle_incoming_chat_packet(inner_val, peer_ip.clone());
+                                        } else if inner_kind == "clipboard_push" {
+                                            self.handle_incoming_clipboard_packet(inner_val, peer_ip.clone());
                                         }
                                     }
                                 }
@@ -1329,11 +1427,28 @@ impl WhooshCoreNode {
                     {
                         self.live_peers.remove(&peer_id);
                     }
+                } else if let Some(addr) = self
+                    .live_peers
+                    .get(&peer_id)
+                    .and_then(|e| parse_host_port(&e.device.ip_addr, e.device.tcp_port))
+                {
+                    if Self::probe_whoosh_peer_addr(addr, Duration::from_millis(800))
+                        .await
+                        .is_none()
+                    {
+                        self.live_peers.remove(&peer_id);
+                    }
                 }
                 return Ok(());
             }
-            if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack") {
+            if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack" | "chat_seen_ack") {
                 self.handle_incoming_chat_packet(val, addr.ip().to_string());
+                let _ = write_half.write_all(b"{\"ok\":true}\n").await;
+                let _ = write_half.flush().await;
+                return Ok(());
+            }
+            if kind == "clipboard_push" {
+                self.handle_incoming_clipboard_packet(val, addr.ip().to_string());
                 let _ = write_half.write_all(b"{\"ok\":true}\n").await;
                 let _ = write_half.flush().await;
                 return Ok(());
@@ -1514,6 +1629,14 @@ impl WhooshCoreNode {
         } else {
             format!("{} 等 {} 项文件", first_file.file_name, offer.files.len())
         };
+
+        if !offer.kvm_drag_drop && !offer.chat_attachment {
+            self.fire_desktop_alert(
+                format!("收到来自 {} 的文件", offer.sender_name),
+                files_summary.clone(),
+                true,
+            );
+        }
 
         let kvm_drag_active = offer.kvm_drag_drop
             && self
@@ -2150,6 +2273,509 @@ impl WhooshCoreNode {
         .await
     }
 
+    pub async fn probe_whoosh_peer_addr(
+        target_addr: SocketAddr,
+        timeout_dur: Duration,
+    ) -> Option<String> {
+        let Ok(Ok(stream)) = tokio::time::timeout(timeout_dur, TcpStream::connect(target_addr)).await
+        else {
+            return None;
+        };
+        let (read_half, mut write_half) = stream.into_split();
+        let ping = b"{\"packet_kind\":\"whoosh_probe_ping\"}\n";
+        if tokio::time::timeout(timeout_dur, async {
+            write_half.write_all(ping).await?;
+            write_half.flush().await
+        })
+        .await
+        .is_err()
+        {
+            return None;
+        }
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let Ok(Ok(n)) = tokio::time::timeout(timeout_dur, reader.read_line(&mut line)).await else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        if val.get("packet_kind").and_then(|v| v.as_str()) == Some("whoosh_probe_pong") {
+            return Some(
+                val.get("peer_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            );
+        }
+        None
+    }
+
+    pub async fn verify_peer_online_for_send(
+        &self,
+        target_peer_id: &str,
+    ) -> Result<PeerDevice, WhooshErrorCode> {
+        let peer = self
+            .list_online_peers()
+            .into_iter()
+            .find(|p| p.peer_id == target_peer_id || p.display_name == target_peer_id)
+            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+        if !peer.online {
+            return Err(WhooshErrorCode::Hw404DeviceNotFound);
+        }
+        if let Some(tx) = self.usb_tx_channels.get(&peer.peer_id) {
+            if !tx.is_closed() {
+                return Ok(peer);
+            }
+            drop(tx);
+            self.usb_tx_channels.remove(&peer.peer_id);
+            self.live_peers.remove(&peer.peer_id);
+            return Err(WhooshErrorCode::Hw404DeviceNotFound);
+        }
+        if !peer.ip_addr.is_empty() && peer.tcp_port > 0 {
+            let addr = parse_host_port(&peer.ip_addr, peer.tcp_port)
+                .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+            if let Some(pong_pid) =
+                Self::probe_whoosh_peer_addr(addr, Duration::from_millis(1200)).await
+            {
+                if pong_pid.is_empty() || pong_pid == peer.peer_id {
+                    if let Some(mut entry) = self.live_peers.get_mut(&peer.peer_id) {
+                        entry.last_seen = Instant::now();
+                    }
+                    return Ok(peer);
+                }
+            }
+            self.live_peers.remove(&peer.peer_id);
+        }
+        Err(WhooshErrorCode::Hw404DeviceNotFound)
+    }
+
+    pub fn spawn_peer_reachability_monitor(self: &Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(4));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                this.run_reachability_probe_once().await;
+            }
+        });
+    }
+
+    pub async fn run_reachability_probe_once(self: &Arc<Self>) {
+        let now = Instant::now();
+        let live_snapshot: Vec<LiveDiscoveredPeer> =
+            self.live_peers.iter().map(|e| e.value().clone()).collect();
+
+        for entry in live_snapshot {
+            let pid = &entry.device.peer_id;
+            if let Some(tx) = self.usb_tx_channels.get(pid) {
+                if !tx.is_closed() {
+                    self.probe_failures.remove(pid);
+                    if now.duration_since(entry.last_seen) >= Duration::from_secs(4) {
+                        let _ = tx.send("{\"packet_kind\":\"usb_ping\"}\n".to_string());
+                    }
+                    continue;
+                }
+            }
+            if entry.device.transport == TransportKind::UsbDirect {
+                self.live_peers.remove(pid);
+                continue;
+            }
+            if now.duration_since(entry.last_seen) < Duration::from_secs(5) {
+                continue;
+            }
+            let alive = match parse_host_port(&entry.device.ip_addr, entry.device.tcp_port) {
+                Some(addr) => Self::probe_whoosh_peer_addr(addr, Duration::from_millis(1200))
+                    .await
+                    .map(|pong_pid| pong_pid.is_empty() || pong_pid == *pid)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if alive {
+                self.probe_failures.remove(pid);
+                if let Some(mut live) = self.live_peers.get_mut(pid) {
+                    live.last_seen = Instant::now();
+                }
+            } else {
+                let fails = {
+                    let mut count = self.probe_failures.entry(pid.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
+                    *count
+                };
+                if fails >= 2
+                    || (!entry.pinned && now.duration_since(entry.last_seen) > Duration::from_secs(12))
+                {
+                    self.live_peers.remove(pid);
+                    self.probe_failures.remove(pid);
+                }
+            }
+        }
+
+        // Probe disconnected direct/QR-paired peers so they automatically come back online without re-scanning QR
+        let known_snapshot: Vec<PeerDevice> = self
+            .known_direct_peers
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        for peer in known_snapshot {
+            if self.live_peers.contains_key(&peer.peer_id)
+                || peer.transport == TransportKind::UsbDirect
+                || peer.ip_addr.is_empty()
+                || peer.tcp_port == 0
+            {
+                continue;
+            }
+            let Some(addr) = parse_host_port(&peer.ip_addr, peer.tcp_port) else {
+                continue;
+            };
+            let Some(pong_pid) =
+                Self::probe_whoosh_peer_addr(addr, Duration::from_millis(1200)).await
+            else {
+                continue;
+            };
+            if !pong_pid.is_empty() && pong_pid != peer.peer_id {
+                continue;
+            }
+            self.record_direct_peer(
+                LanBeaconPacket {
+                    proto: "whoosh-lan-v1".into(),
+                    peer_id: peer.peer_id.clone(),
+                    display_name: peer.display_name.clone(),
+                    device_type: peer.device_type.clone(),
+                    fingerprint: peer.fingerprint.clone(),
+                    tcp_port: peer.tcp_port,
+                    http_port: peer.http_port,
+                    dnd_enabled: false,
+                    sent_at_ms: now_millis(),
+                },
+                peer.ip_addr.clone(),
+            );
+            if !self.usb_tx_channels.contains_key(&peer.peer_id) {
+                let this = self.clone();
+                let pid_clone = peer.peer_id.clone();
+                tokio::spawn(async move {
+                    let _ = this.establish_outbound_lan_control_stream(addr, pid_clone).await;
+                });
+            }
+        }
+    }
+
+    pub async fn establish_outbound_lan_control_stream(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        expected_peer_id: String,
+    ) -> Result<(), String> {
+        let own_id = self
+            .store
+            .get_identity()
+            .map_err(|_| "missing own identity".to_string())?;
+        let own_name = self
+            .store
+            .get_prefs()
+            .map(|p| p.device_name)
+            .unwrap_or_else(|_| "Whoosh Desktop".into());
+
+        let stream = tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(addr))
+            .await
+            .map_err(|_| "connect timeout".to_string())?
+            .map_err(|e| format!("connect error: {e}"))?;
+        let (read_half, mut write_half) = stream.into_split();
+
+        let hello = serde_json::json!({
+            "packet_kind": "usb_hello",
+            "transport": "lan_quic",
+            "peer_id": own_id.peer_id,
+            "display_name": own_name,
+            "device_type": "desktop",
+            "fingerprint": own_id.fingerprint,
+            "tcp_port": self.tcp_port,
+            "http_port": self.http_port,
+            "lan_ip": "",
+        });
+        let mut hello_line = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
+        hello_line.push('\n');
+        tokio::time::timeout(Duration::from_millis(1200), async {
+            write_half.write_all(hello_line.as_bytes()).await?;
+            write_half.flush().await
+        })
+        .await
+        .map_err(|_| "write timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+
+        let mut reader = BufReader::new(read_half);
+        let mut ack_line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut ack_line))
+            .await
+            .map_err(|_| "ack timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("empty ack".into());
+        }
+        let ack: serde_json::Value =
+            serde_json::from_str(&ack_line).map_err(|e| e.to_string())?;
+        if ack.get("packet_kind").and_then(|v| v.as_str()) != Some("usb_hello_ack") {
+            return Err("unexpected ack kind".into());
+        }
+        let remote_id = ack
+            .get("peer_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&expected_peer_id)
+            .to_string();
+        if remote_id.is_empty() || remote_id == own_id.peer_id {
+            return Err("invalid remote peer_id".into());
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        self.usb_tx_channels.insert(remote_id.clone(), tx);
+
+        let this = self.clone();
+        let pid_loop = remote_id.clone();
+        let peer_ip_str = normalize_ip_addr(addr.ip()).to_string();
+        tokio::spawn(async move {
+            let mut line = String::new();
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(5));
+            ping_interval.tick().await;
+            loop {
+                tokio::select! {
+                    read_res = reader.read_line(&mut line) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                                    let kind = val.get("packet_kind").and_then(|v| v.as_str()).unwrap_or("");
+                                    if kind == "usb_ping" {
+                                        if let Some(mut entry) = this.live_peers.get_mut(&pid_loop) {
+                                            entry.last_seen = Instant::now();
+                                        }
+                                    } else if kind == "usb_bye" {
+                                        break;
+                                    } else if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack" | "chat_seen_ack") {
+                                        this.handle_incoming_chat_packet(val, peer_ip_str.clone());
+                                    } else if kind == "clipboard_push" {
+                                        this.handle_incoming_clipboard_packet(val, peer_ip_str.clone());
+                                    }
+                                }
+                                line.clear();
+                            }
+                        }
+                    }
+                    maybe_out = rx.recv() => {
+                        let Some(out_line) = maybe_out else { break; };
+                        if write_half.write_all(out_line.as_bytes()).await.is_err()
+                            || write_half.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        if out_line.contains("\"usb_bye\"") {
+                            break;
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        if write_half.write_all(b"{\"packet_kind\":\"usb_ping\"}\n").await.is_err()
+                            || write_half.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            this.usb_tx_channels.remove(&pid_loop);
+            if Self::probe_whoosh_peer_addr(addr, Duration::from_millis(800))
+                .await
+                .is_none()
+            {
+                this.live_peers.remove(&pid_loop);
+            }
+        });
+
+        Ok(())
+    }
+
+    pub fn set_desktop_alert_hook(
+        &self,
+        hook: Arc<dyn Fn(DesktopIncomingAlert) + Send + Sync>,
+    ) {
+        if let Ok(mut guard) = self.desktop_alert_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    pub fn fire_desktop_alert(&self, title: String, body: String, is_file: bool) {
+        if let Ok(guard) = self.desktop_alert_hook.lock() {
+            if let Some(hook) = guard.as_ref() {
+                hook(DesktopIncomingAlert {
+                    title,
+                    body,
+                    is_file,
+                });
+            }
+        }
+    }
+
+    pub fn list_incoming_clipboards(&self) -> Vec<IncomingClipboardView> {
+        self.incoming_clipboards
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn dismiss_incoming_clipboard(&self, clip_id: Option<&str>) {
+        if let Ok(mut q) = self.incoming_clipboards.lock() {
+            if let Some(id) = clip_id.filter(|s| !s.trim().is_empty()) {
+                q.retain(|item| item.clip_id != id);
+            } else {
+                q.pop_front();
+            }
+        }
+    }
+
+    pub fn handle_incoming_clipboard_packet(&self, val: serde_json::Value, _remote_ip: String) {
+        let text = val
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let sender_peer_id = val
+            .get("sender_peer_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let raw_name = val
+            .get("sender_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("对端设备")
+            .to_string();
+        let remarks = self.store.get_peer_remarks();
+        let sender_name = remarks
+            .get(&sender_peer_id)
+            .filter(|r| !r.trim().is_empty())
+            .cloned()
+            .unwrap_or(raw_name);
+        let clip_id = val
+            .get("clip_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("clip_{}", Uuid::new_v4().simple()));
+        let created_at_ms = val
+            .get("sent_at_ms")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(now_millis);
+
+        if let Some(mut entry) = self.live_peers.get_mut(&sender_peer_id) {
+            entry.last_seen = Instant::now();
+        }
+
+        let view = IncomingClipboardView {
+            clip_id: clip_id.clone(),
+            sender_peer_id,
+            sender_name: sender_name.clone(),
+            text: text.clone(),
+            created_at_ms,
+        };
+        if let Ok(mut q) = self.incoming_clipboards.lock() {
+            if !q.iter().any(|x| x.clip_id == clip_id) {
+                if q.len() >= 20 {
+                    q.pop_back();
+                }
+                q.push_front(view);
+            }
+        }
+
+        let preview: String = text.chars().take(60).collect();
+        self.fire_desktop_alert(
+            format!("收到来自 {sender_name} 的剪切板"),
+            preview,
+            false,
+        );
+    }
+
+    pub async fn send_clipboard_text_to_peer(
+        &self,
+        target_peer_id: &str,
+        text: &str,
+    ) -> Result<String, (WhooshErrorCode, String)> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err((
+                WhooshErrorCode::Sig400InvalidRoomFormat,
+                "剪贴板文本为空".into(),
+            ));
+        }
+        let peer = self.verify_peer_online_for_send(target_peer_id).await.map_err(|e| {
+            (
+                e,
+                format!("目标设备 {target_peer_id} 当前不在线，请确认设备在线后再发送"),
+            )
+        })?;
+        let own_id = self
+            .store
+            .get_identity()
+            .map_err(|e| (e, "读取本机身份失败".into()))?;
+        let own_name = self
+            .store
+            .get_prefs()
+            .map(|p| p.device_name)
+            .unwrap_or_else(|_| "Whoosh Desktop".into());
+        let clip_id = format!("clip_{}", Uuid::new_v4().simple());
+        let pkt = serde_json::json!({
+            "packet_kind": "clipboard_push",
+            "clip_id": clip_id,
+            "sender_peer_id": own_id.peer_id,
+            "sender_name": own_name,
+            "sender_fingerprint": own_id.fingerprint,
+            "sender_tcp_port": self.tcp_port,
+            "text": trimmed,
+            "sent_at_ms": now_millis(),
+        });
+        let mut line = serde_json::to_string(&pkt)
+            .map_err(|_| (WhooshErrorCode::Dsk500IoFailure, "序列化剪贴板失败".into()))?;
+        line.push('\n');
+
+        if let Some(tx) = self.usb_tx_channels.get(&peer.peer_id) {
+            if !tx.is_closed() && tx.send(line.clone()).is_ok() {
+                return Ok(peer.display_name);
+            }
+        }
+
+        let addr = parse_host_port(&peer.ip_addr, peer.tcp_port).ok_or((
+            WhooshErrorCode::Hw404DeviceNotFound,
+            format!("目标设备 {} 端口不可达", peer.display_name),
+        ))?;
+        let stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+            .await
+            .map_err(|_| (WhooshErrorCode::Trn408IceTimeout, "连接对端超时".into()))?
+            .map_err(|_| (WhooshErrorCode::Hw404DeviceNotFound, "无法连接对端".into()))?;
+        let (r, mut w) = stream.into_split();
+        tokio::time::timeout(Duration::from_secs(4), w.write_all(line.as_bytes()))
+            .await
+            .map_err(|_| (WhooshErrorCode::Trn408IceTimeout, "发送剪贴板写入超时".into()))?
+            .map_err(|_| (WhooshErrorCode::Trn408IceTimeout, "发送剪贴板写入失败".into()))?;
+        tokio::time::timeout(Duration::from_secs(4), w.flush())
+            .await
+            .map_err(|_| (WhooshErrorCode::Trn408IceTimeout, "发送剪贴板刷新超时".into()))?
+            .map_err(|_| (WhooshErrorCode::Trn408IceTimeout, "发送剪贴板刷新失败".into()))?;
+
+        let mut reader = BufReader::new(r);
+        let mut ack_line = String::new();
+        let ack_ok = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut ack_line))
+            .await
+            .map(|res| matches!(res, Ok(n) if n > 0))
+            .unwrap_or(false);
+        if !ack_ok {
+            return Err((
+                WhooshErrorCode::Trn408IceTimeout,
+                "等待对端剪贴板接收确认超时".into(),
+            ));
+        }
+        Ok(peer.display_name)
+    }
+
     pub async fn send_paths_to_peer(
         self: &Arc<Self>,
         target_peer_id: &str,
@@ -2170,13 +2796,24 @@ impl WhooshCoreNode {
         if send_paths.is_empty() {
             return Ok(Vec::new());
         }
-        let peer = self
-            .list_online_peers()
-            .into_iter()
-            .find(|p| p.peer_id == target_peer_id || p.display_name == target_peer_id)
-            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
-        let target_addr =
-            parse_host_port(&peer.ip_addr, peer.tcp_port).ok_or(WhooshErrorCode::Trn408IceTimeout)?;
+        let peer = match self.verify_peer_online_for_send(target_peer_id).await {
+            Ok(p) => p,
+            Err(e) => {
+                for d in cleanup_dirs {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                return Err(e);
+            }
+        };
+        let target_addr = match parse_host_port(&peer.ip_addr, peer.tcp_port) {
+            Some(a) => a,
+            None => {
+                for d in cleanup_dirs {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                return Err(WhooshErrorCode::Trn408IceTimeout);
+            }
+        };
 
         let res = self
             .send_file_paths_with_flags(
@@ -2215,6 +2852,7 @@ impl WhooshCoreNode {
         if send_paths.is_empty() {
             return Ok(Vec::new());
         }
+        let _ = self.verify_peer_online_for_send(peer_id).await;
         let (target_addr, peer_name) = self
             .live_peers
             .get(peer_id)
@@ -2257,7 +2895,7 @@ impl WhooshCoreNode {
         reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     ) -> Result<TransferDecisionPacket, WhooshErrorCode> {
         let mut dec_line = String::new();
-        let deadline = tokio::time::sleep(Duration::from_secs(65));
+        let deadline = tokio::time::sleep(Duration::from_secs(30));
         tokio::pin!(deadline);
         let read_fut = reader.read_line(&mut dec_line);
         tokio::pin!(read_fut);
@@ -2356,10 +2994,10 @@ impl WhooshCoreNode {
             kvm_drag_drop,
         };
 
-        let stream = match TcpStream::connect(target_addr).await {
-            Ok(s) => s,
-            Err(_) => {
-                self.set_peer_error(target_peer_id, "连接异常");
+        let stream = match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target_addr)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                self.set_peer_error(target_peer_id, "连接超时");
                 return Err(WhooshErrorCode::Trn408IceTimeout);
             }
         };
@@ -2400,9 +3038,15 @@ impl WhooshCoreNode {
             }
         };
         offer_line.push(b'\n');
-        if write_half.write_all(&offer_line).await.is_err() || write_half.flush().await.is_err() {
+        let hdr_res = tokio::time::timeout(Duration::from_secs(5), async {
+            write_half.write_all(&offer_line).await?;
+            write_half.flush().await
+        })
+        .await;
+        if !matches!(hdr_res, Ok(Ok(()))) {
             self.active_transfer.remove(&offer_id);
-            return Err(WhooshErrorCode::Dsk500IoFailure);
+            self.set_peer_error(target_peer_id, "发送超时");
+            return Err(WhooshErrorCode::Trn408IceTimeout);
         }
 
         let decision = self.wait_for_transfer_decision(&offer_id, &mut reader).await?;
@@ -2635,11 +3279,7 @@ impl WhooshCoreNode {
         if files_meta.is_empty() {
             return Err(WhooshErrorCode::Sig400InvalidRoomFormat);
         }
-        let peer = self
-            .list_online_peers()
-            .into_iter()
-            .find(|p| p.peer_id == target_peer_id || p.display_name == target_peer_id)
-            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+        let peer = self.verify_peer_online_for_send(target_peer_id).await?;
         let target_addr: SocketAddr =
             parse_host_port(&peer.ip_addr, peer.tcp_port).ok_or(WhooshErrorCode::Trn408IceTimeout)?;
 
@@ -2686,10 +3326,10 @@ impl WhooshCoreNode {
             kvm_drag_drop: false,
         };
 
-        let stream = match TcpStream::connect(target_addr).await {
-            Ok(s) => s,
-            Err(_) => {
-                self.set_peer_error(&peer.peer_id, "连接异常");
+        let stream = match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target_addr)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                self.set_peer_error(&peer.peer_id, "连接超时");
                 return Err(WhooshErrorCode::Trn408IceTimeout);
             }
         };
@@ -2730,9 +3370,15 @@ impl WhooshCoreNode {
             }
         };
         offer_line.push(b'\n');
-        if write_half.write_all(&offer_line).await.is_err() || write_half.flush().await.is_err() {
+        let hdr_res = tokio::time::timeout(Duration::from_secs(5), async {
+            write_half.write_all(&offer_line).await?;
+            write_half.flush().await
+        })
+        .await;
+        if !matches!(hdr_res, Ok(Ok(()))) {
             self.active_transfer.remove(&offer_id);
-            return Err(WhooshErrorCode::Dsk500IoFailure);
+            self.set_peer_error(&peer.peer_id, "发送超时");
+            return Err(WhooshErrorCode::Trn408IceTimeout);
         }
 
         let decision = self.wait_for_transfer_decision(&offer_id, &mut reader).await?;
@@ -3117,10 +3763,10 @@ impl WhooshCoreNode {
             kvm_drag_drop,
         };
 
-        let stream = match TcpStream::connect(target_addr).await {
-            Ok(s) => s,
-            Err(_) => {
-                self.set_peer_error(target_peer_id, "连接异常");
+        let stream = match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target_addr)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                self.set_peer_error(target_peer_id, "连接超时");
                 return Err(WhooshErrorCode::Trn408IceTimeout);
             }
         };

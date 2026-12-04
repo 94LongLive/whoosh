@@ -529,6 +529,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/ipc/chat.reveal_burn", post(chat_reveal_burn_handler))
         .route("/ipc/chat.mark_read", post(chat_mark_read_handler))
         .route("/ipc/chat.delete_conversation", post(chat_delete_conversation_handler))
+        .route("/ipc/chat.delete_message", post(chat_delete_message_handler))
         .route(
             "/ipc/cmd_respond_incoming_offer",
             post(respond_offer_handler),
@@ -566,6 +567,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/ipc/mobile/clipboard.send_current",
             post(clipboard_send_handler),
         )
+        .route("/ipc/clipboard.dismiss", post(clipboard_dismiss_handler))
         .route(
             "/ipc/mobile/live_activity.upsert",
             post(live_activity_handler),
@@ -843,7 +845,12 @@ async fn pending_offers_handler(State(state): State<Arc<AppState>>) -> Response 
 
 async fn list_peers_handler(State(state): State<Arc<AppState>>) -> Response {
     let online = state.core.list_online_peers();
-    let trusted_peers = state.core.store.list_trusted_peers().unwrap_or_default();
+    let mut trusted_peers = state.core.store.list_trusted_peers().unwrap_or_default();
+    for offline_known in state.core.list_offline_known_peers() {
+        if !trusted_peers.iter().any(|tp| tp.peer_id == offline_known.peer_id) {
+            trusted_peers.push(offline_known);
+        }
+    }
     let pending = state.core.list_pending_offers();
     let outgoing_pairs = state.core.list_outgoing_pairs();
     let prefs = state.core.store.get_prefs().ok();
@@ -885,6 +892,19 @@ async fn list_peers_handler(State(state): State<Arc<AppState>>) -> Response {
         "outgoing_pairs": outgoing_pairs,
         "encrypt_file_transfer": prefs.as_ref().map(|p| p.encrypt_file_transfer).unwrap_or(true),
         "lan_discoverable": lan_discoverable,
+        "peer_view_mode": prefs
+            .as_ref()
+            .map(|p| p.peer_view_mode.clone())
+            .unwrap_or_else(|| "grid".into()),
+        "notify_on_incoming_file": prefs
+            .as_ref()
+            .map(|p| p.notify_on_incoming_file)
+            .unwrap_or(true),
+        "auto_focus_on_incoming_file": prefs
+            .as_ref()
+            .map(|p| p.auto_focus_on_incoming_file)
+            .unwrap_or(true),
+        "incoming_clipboards": state.core.list_incoming_clipboards(),
         "system_alerts": state.core.list_system_alerts(),
         "active_skin_label": skin,
         "greeting_title": "Hey, Whoosh",
@@ -1219,10 +1239,20 @@ where
                 Ok(_) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
                         let kind = val.get("packet_kind").and_then(|v| v.as_str()).unwrap_or("");
-                        if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack") {
+                        if kind == "usb_ping" {
+                            if let Some(mut entry) = state_r.core.live_peers.get_mut(&pid_r) {
+                                entry.last_seen = std::time::Instant::now();
+                            }
+                        } else if kind == "usb_bye" {
+                            break;
+                        } else if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack" | "chat_seen_ack") {
                             state_r
                                 .core
                                 .handle_incoming_chat_packet(val, peer_ip_str.clone());
+                        } else if kind == "clipboard_push" {
+                            state_r
+                                .core
+                                .handle_incoming_clipboard_packet(val, peer_ip_str.clone());
                         } else if kind == "usb_pull_request" {
                             let pull_id = val
                                 .get("pull_id")
@@ -1267,6 +1297,14 @@ where
             .get(&pid_r)
             .map(|e| e.device.transport == whoosh_protocol::TransportKind::UsbDirect)
             .unwrap_or(false)
+        {
+            state_r.core.live_peers.remove(&pid_r);
+        } else if whoosh_core::WhooshCoreNode::probe_whoosh_peer_addr(
+            pull_target,
+            Duration::from_millis(800),
+        )
+        .await
+        .is_none()
         {
             state_r.core.live_peers.remove(&pid_r);
         }
@@ -2499,9 +2537,22 @@ async fn update_prefs_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
     {
         prefs.encrypt_file_transfer = enc;
     }
+    if let Some(vm) = body.get("peer_view_mode").and_then(|v| v.as_str()) {
+        prefs.peer_view_mode = if vm == "list" {
+            "list".to_string()
+        } else {
+            "grid".to_string()
+        };
+    }
     let lan_changed = body.get("lan_discoverable").and_then(|v| v.as_bool());
     if let Some(lan) = lan_changed {
         prefs.lan_discoverable = lan;
+    }
+    if let Some(notify) = body.get("notify_on_incoming_file").and_then(|v| v.as_bool()) {
+        prefs.notify_on_incoming_file = notify;
+    }
+    if let Some(auto_focus) = body.get("auto_focus_on_incoming_file").and_then(|v| v.as_bool()) {
+        prefs.auto_focus_on_incoming_file = auto_focus;
     }
 
     if let Err(e) = state.core.store.save_prefs(&prefs) {
@@ -2729,7 +2780,10 @@ async fn chat_send_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> 
         .await
     {
         Ok(msg) => Json(ApiResponse::ok(json!({ "message": msg }))).into_response(),
-        Err(e) => api_error(e, "对方当前未在线或连接已关闭，发送失败"),
+        Err(WhooshErrorCode::Trn408IceTimeout) => {
+            api_error(WhooshErrorCode::Trn408IceTimeout, "消息发送超时，已标记为发送失败")
+        }
+        Err(e) => api_error(e, "对方当前未在线或连接已关闭，已标记为发送失败"),
     }
 }
 
@@ -2792,6 +2846,7 @@ async fn chat_mark_read_handler(State(state): State<Arc<AppState>>, bytes: Bytes
         let _ = state.core.store.reset_all_chat_unread();
     } else if !chat_id.is_empty() {
         let _ = state.core.store.reset_chat_unread(chat_id);
+        state.core.mark_chat_seen_and_ack(chat_id);
     }
     Json(ApiResponse::ok(json!({ "ok": true }))).into_response()
 }
@@ -2806,6 +2861,18 @@ async fn chat_delete_conversation_handler(
         let _ = state.core.store.delete_chat_conversation(chat_id);
     }
     Json(ApiResponse::ok(json!({ "deleted": !chat_id.is_empty() }))).into_response()
+}
+
+async fn chat_delete_message_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_optional_json(&bytes);
+    let msg_id = body.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+    if !msg_id.is_empty() {
+        let _ = state.core.store.delete_chat_message(msg_id);
+    }
+    Json(ApiResponse::ok(json!({ "deleted": !msg_id.is_empty() }))).into_response()
 }
 
 async fn request_pair_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -3381,7 +3448,7 @@ async fn clipboard_send_handler(State(state): State<Arc<AppState>>, bytes: Bytes
         .unwrap_or("");
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
 
-    if target.is_empty() || text.is_empty() {
+    if target.is_empty() || text.trim().is_empty() {
         return Json(ApiResponse::ok(json!({
             "sent": false,
             "message": "剪贴板为空或未指定目标设备"
@@ -3389,33 +3456,22 @@ async fn clipboard_send_handler(State(state): State<Arc<AppState>>, bytes: Bytes
         .into_response();
     }
 
-    let online_peers = state.core.list_online_peers();
-    if let Some(peer) = online_peers
-        .iter()
-        .find(|p| p.peer_id == target || p.display_name == target)
-    {
-        if let Some(addr) = parse_host_port(&peer.ip_addr, peer.tcp_port) {
-            let fname = "clipboard_snippet.txt";
-            if let Ok(rec) = state
-                .core
-                .send_bytes_to_addr(addr, &peer.peer_id, &peer.display_name, fname, text.as_bytes())
-                .await
-            {
-                return Json(ApiResponse::ok(json!({
-                    "sent": rec.status == TransferStatus::Completed,
-                    "transfer": rec,
-                    "target_peer": peer.display_name,
-                    "clipboard_summary": format!("已发往 {}：{} 字节", peer.display_name, text.len())
-                })))
-                .into_response();
-            }
-        }
+    match state.core.send_clipboard_text_to_peer(target, text).await {
+        Ok(peer_name) => Json(ApiResponse::ok(json!({
+            "sent": true,
+            "target_peer": peer_name,
+            "clipboard_summary": format!("已发往 {peer_name}：{} 字节", text.len())
+        })))
+        .into_response(),
+        Err((code, msg)) => api_error(code, msg),
     }
+}
 
-    api_error(
-        WhooshErrorCode::Hw404DeviceNotFound,
-        format!("目标设备 {target} 当前不在线，无法投送剪贴板"),
-    )
+async fn clipboard_dismiss_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let clip_id = body.get("clip_id").and_then(|v| v.as_str());
+    state.core.dismiss_incoming_clipboard(clip_id);
+    Json(ApiResponse::ok(json!({ "dismissed": true }))).into_response()
 }
 
 async fn live_activity_handler(bytes: Bytes) -> Response {
@@ -5216,5 +5272,76 @@ mod tests {
         assert_eq!(del_res.status(), StatusCode::OK);
         assert!(store_a.list_trusted_peers().unwrap().is_empty());
         assert!(!node_a.list_online_peers().iter().any(|p| p.peer_id == id_b.peer_id));
+    }
+
+    #[tokio::test]
+    async fn handshake_control_stream_receives_clipboard_push_from_mobile() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let store = Arc::new(WhooshStore::open(None).unwrap());
+        let core = WhooshCoreNode::start(store, 0, 0, false).await.unwrap();
+        let app_state = AppState::new(core.clone());
+        let app = build_app(app_state);
+
+        let mobile_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mob_port = mobile_listener.local_addr().unwrap().port();
+        let mob_peer_id = format!("peer_mob_cb_{}", Uuid::new_v4().simple());
+
+        let mob_pid_task = mob_peer_id.clone();
+        let accept_task = tokio::spawn(async move {
+            let (ctrl_stream, _) =
+                tokio::time::timeout(Duration::from_secs(3), mobile_listener.accept())
+                    .await
+                    .expect("reverse tunnel accept timeout")
+                    .unwrap();
+            let (r, mut w) = tokio::io::split(ctrl_stream);
+            let mut reader = BufReader::new(r);
+            let mut hello_line = String::new();
+            reader.read_line(&mut hello_line).await.unwrap();
+            let ack = format!(
+                "{{\"packet_kind\":\"usb_hello_ack\",\"peer_id\":\"{mob_pid_task}\",\"display_name\":\"Sender iPhone\",\"device_type\":\"mobile\",\"fingerprint\":\"sha256:mobcb\",\"tcp_port\":{mob_port}}}\n"
+            );
+            w.write_all(ack.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+
+            let clip_pkt = format!(
+                "{{\"packet_kind\":\"clipboard_push\",\"clip_id\":\"clip_mob_ctrl_1\",\"sender_peer_id\":\"{mob_pid_task}\",\"sender_name\":\"Sender iPhone\",\"text\":\"Mobile To Desktop Over Control Tunnel\",\"sent_at_ms\":1700000000000}}\n"
+            );
+            w.write_all(clip_pkt.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+
+        let join_res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_scan_or_join_room")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "url": format!(
+                                "http://127.0.0.1:{mob_port}/?r=roomcb12345678901234&peer={mob_peer_id}&name=Sender%20iPhone&fp=sha256%3Amobcb&dt=mobile#key=secretcb123"
+                            )
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(join_res.status(), StatusCode::OK);
+
+        let mut received = Vec::new();
+        for _ in 0..40 {
+            received = core.list_incoming_clipboards();
+            if !received.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].clip_id, "clip_mob_ctrl_1");
+        assert_eq!(received[0].text, "Mobile To Desktop Over Control Tunnel");
+        let _ = accept_task.await;
     }
 }

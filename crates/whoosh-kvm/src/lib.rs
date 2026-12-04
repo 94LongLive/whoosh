@@ -978,6 +978,47 @@ pub mod pasteboard {
         }
     }
 
+    /// Reads file URLs from macOS `generalPasteboard`.
+    pub fn read_general_clipboard_files() -> Vec<PathBuf> {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let pb = msg0(pb_cls, sel(b"generalPasteboard\0"));
+            let files = read_files_from_pb(pb);
+            objc_autoreleasePoolPop(pool);
+            files
+        }
+    }
+
+    /// Reads PNG screenshot image data from macOS `generalPasteboard` into a temp file.
+    pub fn read_general_clipboard_png() -> Vec<PathBuf> {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let pb_cls = cls(b"NSPasteboard\0");
+            let pb = msg0(pb_cls, sel(b"generalPasteboard\0"));
+            let mut files = Vec::new();
+            if !pb.is_null() {
+                let png_type = nsstring("public.png");
+                if !png_type.is_null() {
+                    let ns_data = msg1(pb, sel(b"dataForType:\0"), png_type);
+                    if !ns_data.is_null() {
+                        let len = msg_usize(ns_data, sel(b"length\0"));
+                        let ptr = msg0(ns_data, sel(b"bytes\0")) as *const u8;
+                        if len > 0 && !ptr.is_null() {
+                            let bytes = std::slice::from_raw_parts(ptr, len);
+                            let dst = std::env::temp_dir().join("whoosh_clipboard_image.png");
+                            if std::fs::write(&dst, bytes).is_ok() {
+                                files.push(dst);
+                            }
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            files
+        }
+    }
+
     /// Returns the frontmost macOS application's PID via `NSWorkspace.sharedWorkspace`.
     pub fn frontmost_app_pid() -> i32 {
         unsafe {
@@ -1549,6 +1590,14 @@ pub mod pasteboard {
 
     pub fn write_files_to_general_clipboard(_paths: &[PathBuf]) -> bool {
         false
+    }
+
+    pub fn read_general_clipboard_files() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn read_general_clipboard_png() -> Vec<PathBuf> {
+        Vec::new()
     }
 }
 
