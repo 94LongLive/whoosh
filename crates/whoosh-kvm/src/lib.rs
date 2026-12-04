@@ -424,19 +424,31 @@ pub enum KvmControllerEvent {
     ExitedRemoteToLocal,
 }
 
-fn copy_files_to_desktop(paths: &[std::path::PathBuf]) {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let desktop = std::path::PathBuf::from(home).join("Desktop");
-    if !desktop.is_dir() {
-        return;
+/// Copies files into `target_dir` using non-colliding filenames; skips duplicating if already inside `target_dir`.
+pub fn copy_files_into_directory(
+    paths: &[std::path::PathBuf],
+    target_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    if std::fs::create_dir_all(target_dir).is_err() {
+        return Vec::new();
     }
+    let canon_target = std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    let mut out = Vec::new();
     for src in paths {
+        if !src.is_file() {
+            continue;
+        }
+        if let Some(parent) = src.parent() {
+            let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            if canon_parent == canon_target {
+                out.push(src.clone());
+                continue;
+            }
+        }
         let Some(fname) = src.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let mut dest = desktop.join(fname);
+        let mut dest = target_dir.join(fname);
         if dest.exists() {
             let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
             let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -446,19 +458,22 @@ fn copy_files_to_desktop(paths: &[std::path::PathBuf]) {
                 } else {
                     format!("{stem} ({idx}).{ext}")
                 };
-                let candidate = desktop.join(candidate_name);
+                let candidate = target_dir.join(candidate_name);
                 if !candidate.exists() {
                     dest = candidate;
                     break;
                 }
             }
         }
-        let _ = std::fs::copy(src, dest);
+        if std::fs::copy(src, &dest).is_ok() {
+            out.push(dest);
+        }
     }
+    out
 }
 
-/// Focuses the window/surface under the release cursor and triggers a native paste (`Cmd+V` on macOS,
-/// `Ctrl+V` on Windows) so dragged files land visibly where the user released.
+/// Focuses the window/surface under the release cursor and places dragged files directly into the
+/// resolved target directory (Desktop / Finder folder) or pastes them into an external app window.
 pub fn trigger_local_drop_paste_at(
     paths: &[std::path::PathBuf],
     drop_norm: Option<(i16, i16)>,
@@ -470,25 +485,37 @@ pub fn trigger_local_drop_paste_at(
             return;
         }
         pasteboard::write_files_to_general_clipboard(paths);
+        let (ox, oy, w, h) = primary_display_logical_bounds();
         let pt = match drop_norm {
             Some((ndx, ndy)) => {
-                let (ox, oy, w, h) = primary_display_logical_bounds();
                 let nx = (ndx as f64 / 10000.0).clamp(0.0, 1.0);
                 let ny = (ndy as f64 / 10000.0).clamp(0.0, 1.0);
-                let resolved = ((ox + w * nx).clamp(ox, ox + w - 1.0), (oy + h * ny).clamp(oy, oy + h - 1.0));
+                let resolved = (
+                    (ox + w * nx).clamp(ox, ox + w - 1.0),
+                    (oy + h * ny).clamp(oy, oy + h - 1.0),
+                );
                 if let Ok(mut g) = sink.last_cursor.lock() {
                     *g = Some(resolved);
                 }
-                Some(resolved)
+                resolved
             }
-            None => sink.last_cursor.lock().ok().and_then(|g| *g),
+            None => sink
+                .last_cursor
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or((ox + w * 0.5, oy + h * 0.5)),
         };
-        macos_hid::click_at(pt);
-        std::thread::sleep(Duration::from_millis(150));
-        if pasteboard::frontmost_app_pid() == std::process::id() as i32 {
-            copy_files_to_desktop(paths);
-        } else {
-            macos_hid::post_cmd_v();
+
+        match pasteboard::resolve_drop_target_at(pt) {
+            pasteboard::MacDropTarget::Directory(dir) => {
+                copy_files_into_directory(paths, &dir);
+            }
+            pasteboard::MacDropTarget::ExternalAppPaste { .. } => {
+                macos_hid::click_at(Some(pt));
+                std::thread::sleep(Duration::from_millis(160));
+                macos_hid::post_cmd_v();
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -596,6 +623,40 @@ pub mod pasteboard {
         static NSPasteboardNameDrag: *const c_void;
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *mut c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFURLGetTypeID() -> usize;
+        fn CFURLGetString(an_url: *const c_void) -> *const c_void;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+        fn AXUIElementCopyAttributeValue(
+            element: *const c_void,
+            attribute: *const c_void,
+            value: *mut *mut c_void,
+        ) -> i32;
+        fn AXValueGetValue(
+            value: *const c_void,
+            value_type: u32,
+            value_ptr: *mut c_void,
+        ) -> bool;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MacDropTarget {
+        Directory(PathBuf),
+        ExternalAppPaste { pid: i32 },
+    }
+
     unsafe fn sel(name: &[u8]) -> *mut c_void {
         sel_registerName(name.as_ptr() as *const c_char)
     }
@@ -659,6 +720,18 @@ pub mod pasteboard {
 
     unsafe fn msg_i32(obj: *mut c_void, s: *mut c_void) -> i32 {
         let f: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    unsafe fn msg1_i32(obj: *mut c_void, s: *mut c_void, a1: i32) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, a1)
+    }
+
+    unsafe fn msg_f64(obj: *mut c_void, s: *mut c_void) -> f64 {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> f64 =
             std::mem::transmute(objc_msgSend as *const c_void);
         f(obj, s)
     }
@@ -930,6 +1003,311 @@ pub mod pasteboard {
         }
     }
 
+    fn desktop_dir() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Desktop"))
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct AxPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct AxSize {
+        width: f64,
+        height: f64,
+    }
+
+    unsafe fn ax_copy_attr(el: *const c_void, attr_name: &str) -> *mut c_void {
+        if el.is_null() {
+            return std::ptr::null_mut();
+        }
+        let attr = nsstring(attr_name);
+        if attr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let err = AXUIElementCopyAttributeValue(el, attr as *const c_void, &mut out);
+        if err == 0 {
+            out
+        } else {
+            if !out.is_null() {
+                CFRelease(out);
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe fn ax_window_rect(win: *const c_void) -> Option<(f64, f64, f64, f64)> {
+        let pos_val = ax_copy_attr(win, "AXPosition");
+        let size_val = ax_copy_attr(win, "AXSize");
+        let mut pt = AxPoint { x: 0.0, y: 0.0 };
+        let mut sz = AxSize {
+            width: 0.0,
+            height: 0.0,
+        };
+        let ok_p = !pos_val.is_null()
+            && AXValueGetValue(pos_val, 1, &mut pt as *mut AxPoint as *mut c_void);
+        let ok_s = !size_val.is_null()
+            && AXValueGetValue(size_val, 2, &mut sz as *mut AxSize as *mut c_void);
+        if !pos_val.is_null() {
+            CFRelease(pos_val);
+        }
+        if !size_val.is_null() {
+            CFRelease(size_val);
+        }
+        if ok_p && ok_s {
+            Some((pt.x, pt.y, sz.width, sz.height))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn ax_find_finder_item_dir(el: *const c_void, depth: usize) -> Option<PathBuf> {
+        if el.is_null() || depth > 8 {
+            return None;
+        }
+        let fn_attr = ax_copy_attr(el, "AXFilename");
+        let has_fn = !fn_attr.is_null();
+        if !fn_attr.is_null() {
+            CFRelease(fn_attr);
+        }
+        if has_fn {
+            let url_attr = ax_copy_attr(el, "AXURL");
+            if !url_attr.is_null() {
+                let resolved = if CFGetTypeID(url_attr) == CFURLGetTypeID() {
+                    let s = CFURLGetString(url_attr) as *mut c_void;
+                    resolve_file_url_ns(s)
+                } else {
+                    resolve_file_url_ns(url_attr)
+                };
+                CFRelease(url_attr);
+                if let Some(p) = resolved {
+                    if let Some(parent) = p.parent() {
+                        if parent.is_dir() {
+                            return Some(parent.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        let ch_arr = ax_copy_attr(el, "AXChildren");
+        if ch_arr.is_null() {
+            return None;
+        }
+        let count = msg_usize(ch_arr, sel(b"count\0"));
+        let mut hit = None;
+        for i in 0..count.min(24) {
+            let child = msg_idx(ch_arr, sel(b"objectAtIndex:\0"), i);
+            if let Some(dir) = ax_find_finder_item_dir(child as *const c_void, depth + 1) {
+                hit = Some(dir);
+                break;
+            }
+        }
+        CFRelease(ch_arr);
+        hit
+    }
+
+    unsafe fn resolve_finder_window_dir_ax(
+        finder_pid: i32,
+        target_rect: (f64, f64, f64, f64),
+    ) -> Option<PathBuf> {
+        let app_el = AXUIElementCreateApplication(finder_pid);
+        if app_el.is_null() {
+            return None;
+        }
+        let wins_arr = ax_copy_attr(app_el as *const c_void, "AXWindows");
+        let mut out = None;
+        if !wins_arr.is_null() {
+            let count = msg_usize(wins_arr, sel(b"count\0"));
+            let (tx, ty, tw, th) = target_rect;
+            for i in 0..count {
+                let win = msg_idx(wins_arr, sel(b"objectAtIndex:\0"), i);
+                if let Some((wx, wy, ww, wh)) = ax_window_rect(win as *const c_void) {
+                    if (wx - tx).abs() <= 6.0
+                        && (wy - ty).abs() <= 6.0
+                        && (ww - tw).abs() <= 6.0
+                        && (wh - th).abs() <= 6.0
+                    {
+                        out = ax_find_finder_item_dir(win as *const c_void, 0);
+                        break;
+                    }
+                }
+            }
+            CFRelease(wins_arr);
+        }
+        CFRelease(app_el as *const c_void);
+        out
+    }
+
+    fn probe_finder_insertion_dir_or_desktop(pt: (f64, f64)) -> PathBuf {
+        super::macos_hid::click_at(Some(pt));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let Ok(mut child) = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"Finder\" to POSIX path of (insertion location as alias)",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return desktop_dir();
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        if let Ok(out) = child.wait_with_output() {
+                            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !s.is_empty() {
+                                let p = PathBuf::from(s);
+                                if p.is_dir() {
+                                    return p;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        desktop_dir()
+    }
+
+    /// Hit-tests on-screen windows at `pt` to determine whether a dropped file should be copied into
+    /// Desktop / a specific Finder folder, or pasted via `Cmd+V` into a third-party app window.
+    pub fn resolve_drop_target_at(pt: (f64, f64)) -> MacDropTarget {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+            let arr = CGWindowListCopyWindowInfo(0x11, 0);
+            let mut hit: Option<(i32, String, (f64, f64, f64, f64))> = None;
+            if !arr.is_null() {
+                let key_layer = nsstring("kCGWindowLayer");
+                let key_alpha = nsstring("kCGWindowAlpha");
+                let key_pid = nsstring("kCGWindowOwnerPID");
+                let key_owner = nsstring("kCGWindowOwnerName");
+                let key_bounds = nsstring("kCGWindowBounds");
+                let key_x = nsstring("X");
+                let key_y = nsstring("Y");
+                let key_w = nsstring("Width");
+                let key_h = nsstring("Height");
+                let sel_obj_for_key = sel(b"objectForKey:\0");
+                let sel_double = sel(b"doubleValue\0");
+                let count = msg_usize(arr, sel(b"count\0"));
+                for i in 0..count {
+                    let dict = msg_idx(arr, sel(b"objectAtIndex:\0"), i);
+                    if dict.is_null() {
+                        continue;
+                    }
+                    let layer_num = msg1(dict, sel_obj_for_key, key_layer);
+                    let layer = if !layer_num.is_null() {
+                        msg_i32(layer_num, sel(b"intValue\0"))
+                    } else {
+                        -1
+                    };
+                    if layer != 0 {
+                        continue;
+                    }
+                    let alpha_num = msg1(dict, sel_obj_for_key, key_alpha);
+                    let alpha = if !alpha_num.is_null() {
+                        msg_f64(alpha_num, sel_double)
+                    } else {
+                        1.0
+                    };
+                    if alpha < 0.05 {
+                        continue;
+                    }
+                    let bounds = msg1(dict, sel_obj_for_key, key_bounds);
+                    if bounds.is_null() {
+                        continue;
+                    }
+                    let bx_n = msg1(bounds, sel_obj_for_key, key_x);
+                    let by_n = msg1(bounds, sel_obj_for_key, key_y);
+                    let bw_n = msg1(bounds, sel_obj_for_key, key_w);
+                    let bh_n = msg1(bounds, sel_obj_for_key, key_h);
+                    if bx_n.is_null() || by_n.is_null() || bw_n.is_null() || bh_n.is_null() {
+                        continue;
+                    }
+                    let bx = msg_f64(bx_n, sel_double);
+                    let by = msg_f64(by_n, sel_double);
+                    let bw = msg_f64(bw_n, sel_double);
+                    let bh = msg_f64(bh_n, sel_double);
+                    if bw < 40.0 || bh < 40.0 {
+                        continue;
+                    }
+                    if pt.0 >= bx && pt.0 <= bx + bw && pt.1 >= by && pt.1 <= by + bh {
+                        let pid_num = msg1(dict, sel_obj_for_key, key_pid);
+                        let pid = if !pid_num.is_null() {
+                            msg_i32(pid_num, sel(b"intValue\0"))
+                        } else {
+                            -1
+                        };
+                        let owner_ns = msg1(dict, sel_obj_for_key, key_owner);
+                        let owner = nsstring_to_string(owner_ns).unwrap_or_default();
+                        hit = Some((pid, owner, (bx, by, bw, bh)));
+                        break;
+                    }
+                }
+                CFRelease(arr as *const c_void);
+            }
+
+            let target = match hit {
+                None => MacDropTarget::Directory(desktop_dir()),
+                Some((pid, _, _)) if pid == std::process::id() as i32 => {
+                    MacDropTarget::Directory(desktop_dir())
+                }
+                Some((pid, owner, rect)) => {
+                    let ra_cls = cls(b"NSRunningApplication\0");
+                    let ra = if !ra_cls.is_null() && pid > 0 {
+                        msg1_i32(
+                            ra_cls,
+                            sel(b"runningApplicationWithProcessIdentifier:\0"),
+                            pid,
+                        )
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let bundle_id = if !ra.is_null() {
+                        nsstring_to_string(msg0(ra, sel(b"bundleIdentifier\0"))).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let is_finder = bundle_id == "com.apple.finder"
+                        || owner == "Finder"
+                        || owner == "访达";
+                    if is_finder {
+                        if let Some(dir) = resolve_finder_window_dir_ax(pid, rect) {
+                            MacDropTarget::Directory(dir)
+                        } else {
+                            MacDropTarget::Directory(probe_finder_insertion_dir_or_desktop(pt))
+                        }
+                    } else {
+                        MacDropTarget::ExternalAppPaste { pid }
+                    }
+                }
+            };
+            objc_autoreleasePoolPop(pool);
+            target
+        }
+    }
+
     pub fn write_text_to_named_pasteboard(name: &str, text: &str) -> bool {
         unsafe {
             let pool = objc_autoreleasePoolPush();
@@ -1064,6 +1442,12 @@ pub mod pasteboard {
 pub mod pasteboard {
     use std::path::PathBuf;
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MacDropTarget {
+        Directory(PathBuf),
+        ExternalAppPaste { pid: i32 },
+    }
+
     pub fn drag_pasteboard_change_count() -> isize {
         0
     }
@@ -1086,6 +1470,10 @@ pub mod pasteboard {
 
     pub fn frontmost_app_pid() -> i32 {
         -1
+    }
+
+    pub fn resolve_drop_target_at(_pt: (f64, f64)) -> MacDropTarget {
+        MacDropTarget::ExternalAppPaste { pid: -1 }
     }
 
     pub fn write_files_to_general_clipboard(_paths: &[PathBuf]) -> bool {
@@ -1132,8 +1520,8 @@ mod macos_hid {
         fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
         fn CGDisplayHideCursor(display: u32) -> i32;
         fn CGDisplayShowCursor(display: u32) -> i32;
-        fn CGCursorIsVisible() -> bool;
         fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
         fn CGEventSourceGetKeyboardType(source: *const c_void) -> u32;
         fn CGEventSourceSetKeyboardType(source: *mut c_void, keyboard_type: u32);
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
@@ -1209,6 +1597,7 @@ mod macos_hid {
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
     const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
     const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
     const WHOOSH_SYNTHETIC_TAG: i64 = 0x5748_4F53_4831;
@@ -1463,6 +1852,7 @@ mod macos_hid {
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
                 CFRelease(down);
             }
+            std::thread::sleep(std::time::Duration::from_millis(15));
             let up = CGEventCreateMouseEvent(
                 src,
                 K_CG_EVENT_LEFT_MOUSE_UP,
@@ -1490,6 +1880,7 @@ mod macos_hid {
                 CGEventPost(K_CG_HID_EVENT_TAP, cmd_down);
                 CFRelease(cmd_down);
             }
+            std::thread::sleep(std::time::Duration::from_millis(15));
 
             let v_down = CGEventCreateKeyboardEvent(src, 9, true);
             if !v_down.is_null() {
@@ -1498,6 +1889,7 @@ mod macos_hid {
                 CGEventPost(K_CG_HID_EVENT_TAP, v_down);
                 CFRelease(v_down);
             }
+            std::thread::sleep(std::time::Duration::from_millis(15));
 
             let v_up = CGEventCreateKeyboardEvent(src, 9, false);
             if !v_up.is_null() {
@@ -1506,6 +1898,7 @@ mod macos_hid {
                 CGEventPost(K_CG_HID_EVENT_TAP, v_up);
                 CFRelease(v_up);
             }
+            std::thread::sleep(std::time::Duration::from_millis(15));
 
             let cmd_up = CGEventCreateKeyboardEvent(src, 55, false);
             if !cmd_up.is_null() {
@@ -1694,6 +2087,8 @@ mod macos_hid {
                                 K_CG_MOUSE_EVENT_DELTA_Y,
                                 raw_dy as i64,
                             );
+                        } else if dg.kind == 9 {
+                            CGEventSetIntegerValueField(move_ev, K_CG_MOUSE_EVENT_DELTA_X, 1);
                         }
                         CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
                         CFRelease(move_ev);
@@ -1717,7 +2112,9 @@ mod macos_hid {
         anchor_pt: CGPoint,
         edge_push_px: f64,
         dragging_file_handoff: bool,
-        cursor_hide_depth: u32,
+        cursor_hide_count: u32,
+        entered_at: Option<std::time::Instant>,
+        drag_handoff_started_at: Option<std::time::Instant>,
         last_consumed_drag_pb_count: isize,
         dwell: EdgeDwellTracker,
         remote_active: Arc<AtomicBool>,
@@ -1742,42 +2139,50 @@ mod macos_hid {
             }
         }
 
+        fn hide_local_cursor_once(&mut self) {
+            if self.cursor_hide_count == 0 {
+                unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+                self.cursor_hide_count = 1;
+            }
+        }
+
+        fn show_local_cursor_all(&mut self) {
+            unsafe {
+                while self.cursor_hide_count > 0 {
+                    CGDisplayShowCursor(CGMainDisplayID());
+                    self.cursor_hide_count -= 1;
+                }
+                CGDisplayShowCursor(CGMainDisplayID());
+            }
+        }
+
+        fn finish_drag_handoff_if_active(&mut self) {
+            if !self.dragging_file_handoff {
+                return;
+            }
+            self.dragging_file_handoff = false;
+            self.drag_handoff_started_at = None;
+            let norm_x =
+                ((self.remote_x / self.remote_w.max(1.0)).clamp(0.0, 1.0) * 10000.0).round() as i16;
+            let norm_y =
+                ((self.remote_y / self.remote_h.max(1.0)).clamp(0.0, 1.0) * 10000.0).round() as i16;
+            if let Some(ref tx) = self.event_tx {
+                let _ = tx.send(KvmControllerEvent::DragReleasedOnRemote { norm_x, norm_y });
+            }
+        }
+
         fn enter_remote(&mut self, local_pt: CGPoint, ox: f64, oy: f64, lw: f64, lh: f64, dragging_left: bool) {
             let y_ratio = ((local_pt.y - oy) / lh).clamp(0.0, 1.0);
             let x_ratio = ((local_pt.x - ox) / lw).clamp(0.0, 1.0);
-            let (rx, ry, anchor) = match self.placement.as_str() {
-                "left" => (
-                    (self.remote_w - 4.0).max(1.0),
-                    y_ratio * self.remote_h,
-                    CGPoint {
-                        x: ox + 2.0,
-                        y: local_pt.y,
-                    },
-                ),
-                "top" => (
-                    x_ratio * self.remote_w,
-                    (self.remote_h - 4.0).max(1.0),
-                    CGPoint {
-                        x: local_pt.x,
-                        y: oy + 2.0,
-                    },
-                ),
-                "bottom" => (
-                    x_ratio * self.remote_w,
-                    3.0,
-                    CGPoint {
-                        x: local_pt.x,
-                        y: oy + lh - 3.0,
-                    },
-                ),
-                _ => (
-                    3.0,
-                    y_ratio * self.remote_h,
-                    CGPoint {
-                        x: ox + lw - 3.0,
-                        y: local_pt.y,
-                    },
-                ),
+            let (rx, ry) = match self.placement.as_str() {
+                "left" => ((self.remote_w - 4.0).max(1.0), y_ratio * self.remote_h),
+                "top" => (x_ratio * self.remote_w, (self.remote_h - 4.0).max(1.0)),
+                "bottom" => (x_ratio * self.remote_w, 3.0),
+                _ => (3.0, y_ratio * self.remote_h),
+            };
+            let anchor = CGPoint {
+                x: ox + lw - 1.0,
+                y: oy + lh - 1.0,
             };
             self.remote_x = rx.clamp(0.0, (self.remote_w - 1.0).max(0.0));
             self.remote_y = ry.clamp(0.0, (self.remote_h - 1.0).max(0.0));
@@ -1810,23 +2215,19 @@ mod macos_hid {
                         CGEventPost(K_CG_HID_EVENT_TAP, esc_up);
                         CFRelease(esc_up);
                     }
-                    let up = CGEventCreateMouseEvent(
-                        src,
-                        K_CG_EVENT_LEFT_MOUSE_UP,
-                        anchor,
-                        K_CG_MOUSE_BUTTON_LEFT,
-                    );
-                    if !up.is_null() {
-                        stamp_synthetic(up);
-                        CGEventPost(K_CG_HID_EVENT_TAP, up);
-                        CFRelease(up);
-                    }
                 }
                 files
             } else {
                 Vec::new()
             };
             self.dragging_file_handoff = !dragged_files.is_empty();
+            let now = std::time::Instant::now();
+            self.entered_at = Some(now);
+            self.drag_handoff_started_at = if self.dragging_file_handoff {
+                Some(now)
+            } else {
+                None
+            };
 
             let norm_x = ((self.remote_x / self.remote_w.max(1.0)) * 10000.0).round() as i16;
             let norm_y = ((self.remote_y / self.remote_h.max(1.0)) * 10000.0).round() as i16;
@@ -1841,31 +2242,9 @@ mod macos_hid {
             unsafe {
                 CGAssociateMouseAndMouseCursorPosition(false);
                 CGWarpMouseCursorPosition(anchor);
-                if CGCursorIsVisible() {
-                    CGDisplayHideCursor(CGMainDisplayID());
-                    self.cursor_hide_depth = self.cursor_hide_depth.saturating_add(1);
-                }
             }
+            self.hide_local_cursor_once();
             self.remote_active.store(true, Ordering::SeqCst);
-            if dragging_left {
-                let ra = self.remote_active.clone();
-                let anchor_copy = anchor;
-                std::thread::spawn(move || {
-                    for delay_ms in [50u64, 90, 140] {
-                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                        if !ra.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        unsafe {
-                            CGAssociateMouseAndMouseCursorPosition(false);
-                            CGWarpMouseCursorPosition(anchor_copy);
-                            if CGCursorIsVisible() {
-                                CGDisplayHideCursor(CGMainDisplayID());
-                            }
-                        }
-                    }
-                });
-            }
             if let Some(ref tx) = self.event_tx {
                 let _ = tx.send(KvmControllerEvent::EnteredRemote { dragged_files });
             }
@@ -1894,17 +2273,27 @@ mod macos_hid {
             };
             self.remote_active.store(false, Ordering::SeqCst);
             self.dragging_file_handoff = false;
+            self.entered_at = None;
+            self.drag_handoff_started_at = None;
             self.dwell.dwell_started_at = None;
             self.edge_push_px = 0.0;
-            self.cursor_hide_depth = 0;
             unsafe {
                 CGWarpMouseCursorPosition(return_pt);
                 CGAssociateMouseAndMouseCursorPosition(true);
-                for _ in 0..8 {
-                    CGDisplayShowCursor(CGMainDisplayID());
-                    if CGCursorIsVisible() {
-                        break;
-                    }
+            }
+            self.show_local_cursor_all();
+            unsafe {
+                let src = persistent_private_source();
+                let mv = CGEventCreateMouseEvent(
+                    src,
+                    K_CG_EVENT_MOUSE_MOVED,
+                    return_pt,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                );
+                if !mv.is_null() {
+                    stamp_synthetic(mv);
+                    CGEventPost(K_CG_HID_EVENT_TAP, mv);
+                    CFRelease(mv);
                 }
             }
             if let Some(ref tx) = self.event_tx {
@@ -2024,10 +2413,15 @@ mod macos_hid {
                 unsafe {
                     CGAssociateMouseAndMouseCursorPosition(false);
                     CGWarpMouseCursorPosition(state.anchor_pt);
-                    if CGCursorIsVisible() && state.cursor_hide_depth < 6 {
-                        CGDisplayHideCursor(CGMainDisplayID());
-                        state.cursor_hide_depth += 1;
-                    }
+                }
+                if state.dragging_file_handoff
+                    && ev_type == K_CG_EVENT_MOUSE_MOVED
+                    && state
+                        .drag_handoff_started_at
+                        .map(|t| t.elapsed() >= std::time::Duration::from_millis(180))
+                        .unwrap_or(true)
+                {
+                    state.finish_drag_handoff_if_active();
                 }
                 let norm_x = ((state.remote_x / state.remote_w.max(1.0)).clamp(0.0, 1.0) * 10000.0)
                     .round() as i16;
@@ -2050,16 +2444,7 @@ mod macos_hid {
             }
             K_CG_EVENT_LEFT_MOUSE_UP => {
                 if state.dragging_file_handoff {
-                    state.dragging_file_handoff = false;
-                    let norm_x = ((state.remote_x / state.remote_w.max(1.0)).clamp(0.0, 1.0)
-                        * 10000.0)
-                        .round() as i16;
-                    let norm_y = ((state.remote_y / state.remote_h.max(1.0)).clamp(0.0, 1.0)
-                        * 10000.0)
-                        .round() as i16;
-                    if let Some(ref tx) = state.event_tx {
-                        let _ = tx.send(KvmControllerEvent::DragReleasedOnRemote { norm_x, norm_y });
-                    }
+                    state.finish_drag_handoff_if_active();
                     return std::ptr::null_mut();
                 }
                 state.send_dg(KvmDatagram { kind: 4, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 2 });
@@ -2214,7 +2599,9 @@ mod macos_hid {
             anchor_pt: CGPoint { x: 0.0, y: 0.0 },
             edge_push_px: 0.0,
             dragging_file_handoff: false,
-            cursor_hide_depth: 0,
+            cursor_hide_count: 0,
+            entered_at: None,
+            drag_handoff_started_at: None,
             last_consumed_drag_pb_count: super::pasteboard::drag_pasteboard_change_count(),
             dwell: EdgeDwellTracker::default(),
             remote_active: remote_active.clone(),
@@ -2297,18 +2684,40 @@ mod macos_hid {
                             }
                         }
                     }
+                } else {
+                    if state
+                        .entered_at
+                        .map(|t| t.elapsed() < std::time::Duration::from_millis(400))
+                        .unwrap_or(false)
+                    {
+                        CGAssociateMouseAndMouseCursorPosition(false);
+                        CGWarpMouseCursorPosition(state.anchor_pt);
+                    }
+                    if state.dragging_file_handoff
+                        && state
+                            .drag_handoff_started_at
+                            .map(|t| t.elapsed() >= std::time::Duration::from_millis(180))
+                            .unwrap_or(false)
+                    {
+                        let down_combined = CGEventSourceButtonState(
+                            K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                            K_CG_MOUSE_BUTTON_LEFT,
+                        );
+                        let down_hid = CGEventSourceButtonState(
+                            K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE,
+                            K_CG_MOUSE_BUTTON_LEFT,
+                        );
+                        if !down_combined && !down_hid {
+                            state.finish_drag_handoff_if_active();
+                        }
+                    }
                 }
             }
 
             if remote_active.swap(false, Ordering::SeqCst) {
                 CGAssociateMouseAndMouseCursorPosition(true);
-                for _ in 0..8 {
-                    CGDisplayShowCursor(CGMainDisplayID());
-                    if CGCursorIsVisible() {
-                        break;
-                    }
-                }
             }
+            state.show_local_cursor_all();
             CGEventTapEnable(tap, false);
             CFRunLoopRemoveSource(rl, source, kCFRunLoopDefaultMode);
             CFMachPortInvalidate(tap);
@@ -3136,5 +3545,49 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sink.active_modifiers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn copy_files_into_directory_avoids_self_duplication_and_handles_collisions() {
+        let dir_a = std::env::temp_dir().join(format!("whoosh_copy_a_{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("whoosh_copy_b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let src = dir_a.join("demo.txt");
+        std::fs::write(&src, b"payload-1").unwrap();
+
+        // Copying into the same parent directory keeps the original path without creating demo (1).txt
+        let same = copy_files_into_directory(std::slice::from_ref(&src), &dir_a);
+        assert_eq!(same, vec![src.clone()]);
+        assert!(!dir_a.join("demo (1).txt").exists());
+
+        // Copying into another directory copies, and a second copy creates a numbered non-colliding file
+        let first = copy_files_into_directory(std::slice::from_ref(&src), &dir_b);
+        assert_eq!(first, vec![dir_b.join("demo.txt")]);
+        assert_eq!(std::fs::read(&first[0]).unwrap(), b"payload-1");
+
+        let second = copy_files_into_directory(std::slice::from_ref(&src), &dir_b);
+        assert_eq!(second, vec![dir_b.join("demo (1).txt")]);
+        assert_eq!(std::fs::read(&second[0]).unwrap(), b"payload-1");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_drop_target_returns_valid_target_without_crash() {
+        let target = pasteboard::resolve_drop_target_at((-500.0, -500.0));
+        match target {
+            pasteboard::MacDropTarget::Directory(p) => {
+                assert!(p.ends_with("Desktop") || p == std::path::Path::new("/tmp"));
+            }
+            pasteboard::MacDropTarget::ExternalAppPaste { .. } => {
+                panic!("off-screen point should resolve to Directory fallback");
+            }
+        }
     }
 }
