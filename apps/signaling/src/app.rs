@@ -339,6 +339,8 @@ impl AppState {
                         "permission_denied"
                     } else if eng.is_remote_active() {
                         "remote_active"
+                    } else if eng.is_mouse_only() {
+                        "running_mouse_only"
                     } else {
                         "running"
                     }

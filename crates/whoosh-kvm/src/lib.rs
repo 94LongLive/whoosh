@@ -385,6 +385,7 @@ pub struct KvmControllerEngine {
     running: Arc<AtomicBool>,
     remote_active: Arc<AtomicBool>,
     permission_denied: Arc<AtomicBool>,
+    mouse_only: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -393,14 +394,16 @@ impl KvmControllerEngine {
         let running = Arc::new(AtomicBool::new(true));
         let remote_active = Arc::new(AtomicBool::new(false));
         let permission_denied = Arc::new(AtomicBool::new(false));
+        let mouse_only = Arc::new(AtomicBool::new(false));
 
         #[cfg(target_os = "macos")]
         let thread = {
             let r = running.clone();
             let ra = remote_active.clone();
             let pd = permission_denied.clone();
+            let mo = mouse_only.clone();
             Some(std::thread::spawn(move || {
-                macos_hid::run_controller_tap(cfg, r, ra, pd, tx_packets);
+                macos_hid::run_controller_tap(cfg, r, ra, pd, mo, tx_packets);
             }))
         };
         #[cfg(not(target_os = "macos"))]
@@ -413,6 +416,7 @@ impl KvmControllerEngine {
             running,
             remote_active,
             permission_denied,
+            mouse_only,
             thread,
         }
     }
@@ -423,6 +427,10 @@ impl KvmControllerEngine {
 
     pub fn is_permission_denied(&self) -> bool {
         self.permission_denied.load(Ordering::Relaxed)
+    }
+
+    pub fn is_mouse_only(&self) -> bool {
+        self.mouse_only.load(Ordering::Relaxed)
     }
 
     pub fn shutdown(&mut self) {
@@ -478,6 +486,8 @@ mod macos_hid {
         fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
         fn CGDisplayHideCursor(display: u32) -> i32;
         fn CGDisplayShowCursor(display: u32) -> i32;
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGEventGetFlags(event: *const c_void) -> u64;
@@ -534,8 +544,10 @@ mod macos_hid {
     }
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
     const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -627,23 +639,44 @@ mod macos_hid {
         pt
     }
 
+    struct ZeroSuppSource(*mut c_void);
+
+    impl ZeroSuppSource {
+        unsafe fn new() -> Self {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            }
+            Self(src)
+        }
+    }
+
+    impl Drop for ZeroSuppSource {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
     fn post_mouse_button(down_type: u32, up_type: u32, button: u32, modifiers: u16) {
         unsafe {
-            let cur_ev = CGEventCreate(std::ptr::null());
+            let src = ZeroSuppSource::new();
+            let cur_ev = CGEventCreate(src.0);
             if cur_ev.is_null() {
                 return;
             }
             let pt = clamp_to_main_display(CGEventGetLocation(cur_ev));
             CFRelease(cur_ev);
             if modifiers == 0 || modifiers == 1 {
-                let down = CGEventCreateMouseEvent(std::ptr::null(), down_type, pt, button);
+                let down = CGEventCreateMouseEvent(src.0, down_type, pt, button);
                 if !down.is_null() {
                     CGEventPost(K_CG_HID_EVENT_TAP, down);
                     CFRelease(down);
                 }
             }
             if modifiers == 0 || modifiers == 2 {
-                let up = CGEventCreateMouseEvent(std::ptr::null(), up_type, pt, button);
+                let up = CGEventCreateMouseEvent(src.0, up_type, pt, button);
                 if !up.is_null() {
                     CGEventPost(K_CG_HID_EVENT_TAP, up);
                     CFRelease(up);
@@ -654,9 +687,10 @@ mod macos_hid {
 
     pub fn inject(dg: KvmDatagram, left_down: bool, right_down: bool) {
         unsafe {
+            let src = ZeroSuppSource::new();
             match dg.kind {
                 1 => {
-                    let cur_ev = CGEventCreate(std::ptr::null());
+                    let cur_ev = CGEventCreate(src.0);
                     if cur_ev.is_null() {
                         return;
                     }
@@ -672,18 +706,17 @@ mod macos_hid {
                     } else {
                         (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
                     };
-                    if !left_down && !right_down {
-                        CGWarpMouseCursorPosition(pt);
-                    }
-                    let move_ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
+                    let move_ev = CGEventCreateMouseEvent(src.0, ev_type, pt, btn);
                     if !move_ev.is_null() {
+                        CGEventSetIntegerValueField(move_ev, K_CG_MOUSE_EVENT_DELTA_X, dg.dx as i64);
+                        CGEventSetIntegerValueField(move_ev, K_CG_MOUSE_EVENT_DELTA_Y, dg.dy as i64);
                         CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
                         CFRelease(move_ev);
                     }
                 }
                 2 => {
                     let scroll_ev = CGEventCreateScrollWheelEvent(
-                        std::ptr::null(),
+                        src.0,
                         K_CG_SCROLL_EVENT_UNIT_PIXEL,
                         1,
                         dg.wheel as i32,
@@ -703,7 +736,7 @@ mod macos_hid {
                 3 => {
                     let flags = modifiers_to_cg_flags(dg.modifiers);
                     let down_ev = CGEventCreateKeyboardEvent(
-                        std::ptr::null(),
+                        src.0,
                         (dg.keycode & 0xFFFF) as u16,
                         true,
                     );
@@ -715,7 +748,7 @@ mod macos_hid {
                         CFRelease(down_ev);
                     }
                     let up_ev = CGEventCreateKeyboardEvent(
-                        std::ptr::null(),
+                        src.0,
                         (dg.keycode & 0xFFFF) as u16,
                         false,
                     );
@@ -748,7 +781,7 @@ mod macos_hid {
                 7 => {
                     let flags = modifiers_to_cg_flags(dg.modifiers);
                     let down_ev = CGEventCreateKeyboardEvent(
-                        std::ptr::null(),
+                        src.0,
                         (dg.keycode & 0xFFFF) as u16,
                         true,
                     );
@@ -763,7 +796,7 @@ mod macos_hid {
                 8 => {
                     let flags = modifiers_to_cg_flags(dg.modifiers);
                     let up_ev = CGEventCreateKeyboardEvent(
-                        std::ptr::null(),
+                        src.0,
                         (dg.keycode & 0xFFFF) as u16,
                         false,
                     );
@@ -785,7 +818,7 @@ mod macos_hid {
                     });
                     CGWarpMouseCursorPosition(pt);
                     let move_ev = CGEventCreateMouseEvent(
-                        std::ptr::null(),
+                        src.0,
                         K_CG_EVENT_MOUSE_MOVED,
                         pt,
                         K_CG_MOUSE_BUTTON_LEFT,
@@ -810,10 +843,19 @@ mod macos_hid {
         remote_h: f64,
         remote_x: f64,
         remote_y: f64,
-        lock_pt: CGPoint,
+        edge_push_px: f64,
         dwell: EdgeDwellTracker,
         remote_active: Arc<AtomicBool>,
         tx_packets: Arc<AtomicU64>,
+    }
+
+    fn is_cursor_at_target_edge(placement: &str, pt: CGPoint, ox: f64, oy: f64, lw: f64, lh: f64) -> bool {
+        match placement {
+            "left" => pt.x <= ox + 2.0,
+            "top" => pt.y <= oy + 2.0,
+            "bottom" => pt.y >= oy + lh - 2.0,
+            _ => pt.x >= ox + lw - 2.0,
+        }
     }
 
     impl TapState {
@@ -863,7 +905,8 @@ mod macos_hid {
             };
             self.remote_x = rx.clamp(0.0, (self.remote_w - 1.0).max(0.0));
             self.remote_y = ry.clamp(0.0, (self.remote_h - 1.0).max(0.0));
-            self.lock_pt = anchor;
+            self.edge_push_px = 0.0;
+            self.dwell.dwell_started_at = None;
             let norm_x = ((self.remote_x / self.remote_w.max(1.0)) * 10000.0).round() as i16;
             let norm_y = ((self.remote_y / self.remote_h.max(1.0)) * 10000.0).round() as i16;
             self.send_dg(KvmDatagram {
@@ -887,24 +930,25 @@ mod macos_hid {
             let y_ratio = (self.remote_y / self.remote_h.max(1.0)).clamp(0.0, 1.0);
             let return_pt = match self.placement.as_str() {
                 "left" => CGPoint {
-                    x: ox + 8.0,
+                    x: ox + 10.0,
                     y: oy + y_ratio * lh,
                 },
                 "top" => CGPoint {
                     x: ox + x_ratio * lw,
-                    y: oy + 8.0,
+                    y: oy + 10.0,
                 },
                 "bottom" => CGPoint {
                     x: ox + x_ratio * lw,
-                    y: oy + lh - 8.0,
+                    y: oy + lh - 10.0,
                 },
                 _ => CGPoint {
-                    x: ox + lw - 8.0,
+                    x: ox + lw - 10.0,
                     y: oy + y_ratio * lh,
                 },
             };
             self.remote_active.store(false, Ordering::SeqCst);
             self.dwell.dwell_started_at = None;
+            self.edge_push_px = 0.0;
             unsafe {
                 CGWarpMouseCursorPosition(return_pt);
                 CGAssociateMouseAndMouseCursorPosition(true);
@@ -946,15 +990,25 @@ mod macos_hid {
             );
             if is_move {
                 let pt = unsafe { CGEventGetLocation(event) };
-                let at_edge = match state.placement.as_str() {
-                    "left" => pt.x <= ox + 1.5,
-                    "top" => pt.y <= oy + 1.5,
-                    "bottom" => pt.y >= oy + lh - 2.0,
-                    _ => pt.x >= ox + lw - 2.0,
-                };
-                if state.dwell.on_edge_hit(at_edge, "remote", state.edge_debounce_ms) {
-                    state.enter_remote(pt, ox, oy, lw, lh);
-                    return std::ptr::null_mut();
+                let at_edge = is_cursor_at_target_edge(&state.placement, pt, ox, oy, lw, lh);
+                if at_edge {
+                    let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) };
+                    let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) };
+                    let push = match state.placement.as_str() {
+                        "left" => if dx < 0 { (-dx) as f64 } else { 0.0 },
+                        "top" => if dy < 0 { (-dy) as f64 } else { 0.0 },
+                        "bottom" => if dy > 0 { dy as f64 } else { 0.0 },
+                        _ => if dx > 0 { dx as f64 } else { 0.0 },
+                    };
+                    state.edge_push_px += push;
+                    let dwell_hit = state.dwell.on_edge_hit(true, "remote", state.edge_debounce_ms);
+                    if state.edge_debounce_ms == 0 || dwell_hit || state.edge_push_px >= 8.0 {
+                        state.enter_remote(pt, ox, oy, lw, lh);
+                        return std::ptr::null_mut();
+                    }
+                } else {
+                    state.edge_push_px = 0.0;
+                    state.dwell.on_edge_hit(false, "remote", state.edge_debounce_ms);
                 }
             }
             return event;
@@ -1099,6 +1153,7 @@ mod macos_hid {
         running: Arc<AtomicBool>,
         remote_active: Arc<AtomicBool>,
         permission_denied: Arc<AtomicBool>,
+        mouse_only: Arc<AtomicBool>,
         tx_packets: Arc<AtomicU64>,
     ) {
         let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
@@ -1116,37 +1171,53 @@ mod macos_hid {
             remote_h: (cfg.remote_height.max(240)) as f64,
             remote_x: 0.0,
             remote_y: 0.0,
-            lock_pt: CGPoint { x: 0.0, y: 0.0 },
+            edge_push_px: 0.0,
             dwell: EdgeDwellTracker::default(),
             remote_active: remote_active.clone(),
             tx_packets,
         });
 
-        let mask: u64 = (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+        let mouse_mask: u64 = (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
             | (1 << K_CG_EVENT_LEFT_MOUSE_UP)
             | (1 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
             | (1 << K_CG_EVENT_RIGHT_MOUSE_UP)
             | (1 << K_CG_EVENT_MOUSE_MOVED)
             | (1 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
             | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
-            | (1 << K_CG_EVENT_KEY_DOWN)
-            | (1 << K_CG_EVENT_KEY_UP)
-            | (1 << K_CG_EVENT_FLAGS_CHANGED)
             | (1 << K_CG_EVENT_SCROLL_WHEEL)
             | (1 << K_CG_EVENT_OTHER_MOUSE_DOWN)
             | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
             | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
 
+        let full_mask: u64 = mouse_mask
+            | (1 << K_CG_EVENT_KEY_DOWN)
+            | (1 << K_CG_EVENT_KEY_UP)
+            | (1 << K_CG_EVENT_FLAGS_CHANGED);
+
         let state_ptr = (&mut *state) as *mut TapState as *mut c_void;
         unsafe {
-            let tap = CGEventTapCreate(
-                K_CG_HID_EVENT_TAP,
+            let mut tap = CGEventTapCreate(
+                K_CG_SESSION_EVENT_TAP,
                 K_CG_HEAD_INSERT_EVENT_TAP,
                 K_CG_EVENT_TAP_OPTION_DEFAULT,
-                mask,
+                full_mask,
                 tap_callback,
                 state_ptr,
             );
+            if tap.is_null() {
+                // Fall back to mouse-only session tap if Input Monitoring / keyboard tap is restricted
+                tap = CGEventTapCreate(
+                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_DEFAULT,
+                    mouse_mask,
+                    tap_callback,
+                    state_ptr,
+                );
+                if !tap.is_null() {
+                    mouse_only.store(true, Ordering::SeqCst);
+                }
+            }
             if tap.is_null() {
                 permission_denied.store(true, Ordering::SeqCst);
                 return;
@@ -1163,7 +1234,25 @@ mod macos_hid {
             CGEventTapEnable(tap, true);
 
             while running.load(Ordering::Relaxed) {
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+                if !remote_active.load(Ordering::Relaxed) {
+                    if let Some(started) = state.dwell.dwell_started_at {
+                        if started.elapsed() >= std::time::Duration::from_millis(state.edge_debounce_ms as u64) {
+                            let cur_ev = CGEventCreate(std::ptr::null());
+                            if !cur_ev.is_null() {
+                                let pt = CGEventGetLocation(cur_ev);
+                                CFRelease(cur_ev);
+                                let (ox, oy, lw, lh) = main_display_bounds();
+                                if is_cursor_at_target_edge(&state.placement, pt, ox, oy, lw, lh) {
+                                    state.enter_remote(pt, ox, oy, lw, lh);
+                                } else {
+                                    state.dwell.dwell_started_at = None;
+                                    state.edge_push_px = 0.0;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if remote_active.swap(false, Ordering::SeqCst) {

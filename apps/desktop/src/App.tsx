@@ -412,7 +412,7 @@ export default function App() {
     height: 1440,
   });
   const [kvmAccessibilityGranted, setKvmAccessibilityGranted] = useState(true);
-  const [kvmEngineState, setKvmEngineState] = useState<'idle' | 'running' | 'remote_active' | 'permission_denied'>('idle');
+  const [kvmEngineState, setKvmEngineState] = useState<'idle' | 'running' | 'running_mouse_only' | 'remote_active' | 'permission_denied'>('idle');
   const [kvmEligiblePeers, setKvmEligiblePeers] = useState<KvmPeerProbe[]>([]);
   const [kvmProbing, setKvmProbing] = useState(false);
   const [kvmSelectedPeerId, setKvmSelectedPeerId] = useState('');
@@ -640,7 +640,7 @@ export default function App() {
           setKvmAccessibilityGranted(d.accessibility_granted);
         }
         if (typeof d.controller_engine_state === 'string') {
-          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'remote_active' | 'permission_denied');
+          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'running_mouse_only' | 'remote_active' | 'permission_denied');
         }
         if (Array.isArray(d.eligible_peers)) {
           setKvmEligiblePeers(d.eligible_peers as KvmPeerProbe[]);
@@ -648,7 +648,7 @@ export default function App() {
         setKvmSession((d.session as KvmActiveSession) || null);
         setKvmPendingIncoming((d.pending_incoming as KvmSessionOffer) || null);
         if (typeof d.controller_engine_state === 'string') {
-          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'remote_active' | 'permission_denied');
+          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'running_mouse_only' | 'remote_active' | 'permission_denied');
         }
         setKvmTxPackets(Number(d.tx_packets || 0));
         setKvmRxPackets(Number(d.rx_packets || 0));
@@ -958,7 +958,7 @@ export default function App() {
         setKvmSession((d.session as KvmActiveSession) || null);
         setKvmPendingIncoming((d.pending_incoming as KvmSessionOffer) || null);
         if (typeof d.controller_engine_state === 'string') {
-          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'remote_active' | 'permission_denied');
+          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'running_mouse_only' | 'remote_active' | 'permission_denied');
         }
         showToast(target ? '跨屏服务已开启，正在探测可跨屏设备' : '跨屏服务已关闭', target ? 'success' : 'info');
       } else {
@@ -3292,7 +3292,9 @@ export default function App() {
                         ? `光标当前位于 ${kvmSession.peer_name} 屏幕上（向${oppositePlacementTextMap[activePlacement]}滑回或按 Ctrl+Alt+Shift+Esc 返回本机）`
                         : kvmEngineState === 'permission_denied'
                           ? '系统级边缘接力未生效：请先授予 macOS 辅助功能权限（仍可使用下方手动操控板）'
-                          : `系统级无缝跨屏已就绪：直接将鼠标移向本机屏幕「${placementTextMap[activePlacement]}」边缘即可滑入 ${kvmSession.peer_name}（已发送 ${kvmTxPackets} 包）`}
+                          : kvmEngineState === 'running_mouse_only'
+                            ? `鼠标边缘跨屏已就绪（如需键盘同步请在系统设置 → 输入监控勾选 whoosh!）：直接将鼠标移向「${placementTextMap[activePlacement]}」边缘即可滑入 ${kvmSession.peer_name}（已发送 ${kvmTxPackets} 包）`
+                            : `系统级无缝跨屏已就绪：直接将鼠标移向本机屏幕「${placementTextMap[activePlacement]}」边缘即可滑入 ${kvmSession.peer_name}（已发送 ${kvmTxPackets} 包）`}
                     </span>
                   </div>
 
