@@ -31,8 +31,9 @@ use whoosh_hwlink::{
     validate_usb_tunnel_activation,
 };
 use whoosh_kvm::{
-    check_accessibility_permission, probe_local_kvm_layout, validate_kvm_layout, KvmLayoutConfig,
-    KvmRelayClient, KvmRelayServer, OsInputSink, ScreenRect,
+    check_accessibility_permission, open_accessibility_settings, primary_display_logical_bounds,
+    probe_local_kvm_layout, validate_kvm_layout, KvmControllerConfig, KvmControllerEngine,
+    KvmLayoutConfig, KvmRelayClient, KvmRelayServer, OsInputSink, ScreenRect,
 };
 use whoosh_protocol::{
     decrypt_signal_payload, encrypt_signal_payload, ApiResponse, KvmDatagram, LanBeaconPacket,
@@ -64,6 +65,7 @@ pub struct AppState {
     pub kvm_input_sink: Arc<OsInputSink>,
     pub kvm_relay_server: tokio::sync::Mutex<Option<KvmRelayServer>>,
     pub kvm_relay_client: tokio::sync::Mutex<Option<(String, SocketAddr, KvmRelayClient)>>,
+    pub kvm_controller_engine: tokio::sync::Mutex<Option<(String, KvmControllerEngine)>>,
     pub kvm_tx_packets: Arc<AtomicU64>,
 }
 
@@ -83,14 +85,24 @@ impl AppState {
         hw_usb_active.insert("usb".to_string(), false);
         hw_usb_active.insert("ble".to_string(), true);
 
-        // Initialize real local KVM layout once if absent, and sync primary screen size
+        // Initialize real local KVM layout using CoreGraphics logical display bounds
         let mut layout = core
             .store
             .get_kv_json::<KvmLayoutConfig>("kvm_layout")
             .ok()
             .flatten()
             .unwrap_or_else(probe_local_kvm_layout);
-        if let Some(primary) = layout.screens.first() {
+        let (_, _, lw, lh) = primary_display_logical_bounds();
+        let (lw_i, lh_i) = (lw as i32, lh as i32);
+        if lw_i > 320 && lh_i > 240 {
+            if let Some(primary) = layout.screens.first_mut() {
+                primary.width = lw_i;
+                primary.height = lh_i;
+            }
+            if let Ok(mut guard) = core.kvm_local_screen.lock() {
+                *guard = (lw_i, lh_i);
+            }
+        } else if let Some(primary) = layout.screens.first() {
             if let Ok(mut guard) = core.kvm_local_screen.lock() {
                 *guard = (primary.width, primary.height);
             }
@@ -117,8 +129,72 @@ impl AppState {
             kvm_input_sink,
             kvm_relay_server: tokio::sync::Mutex::new(None),
             kvm_relay_client: tokio::sync::Mutex::new(None),
+            kvm_controller_engine: tokio::sync::Mutex::new(None),
             kvm_tx_packets: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub async fn sync_kvm_controller_engine(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let session = self.core.kvm_session.lock().ok().and_then(|g| g.clone());
+        let mut guard = self.kvm_controller_engine.lock().await;
+        match session {
+            Some(sess)
+                if sess.role == "controller"
+                    && sess.status == "active"
+                    && sess.peer_udp_port > 0 =>
+            {
+                let already_running = guard
+                    .as_ref()
+                    .map(|(sid, _)| sid == &sess.session_id)
+                    .unwrap_or(false);
+                if already_running {
+                    return;
+                }
+                if let Some((_, mut old)) = guard.take() {
+                    old.shutdown();
+                }
+                if let Ok(target_udp_addr) =
+                    format!("{}:{}", sess.peer_ip, sess.peer_udp_port).parse()
+                {
+                    let (rw, rh) = self
+                        .core
+                        .kvm_peer_probes
+                        .get(&sess.peer_id)
+                        .map(|p| (p.screen_width, p.screen_height))
+                        .unwrap_or_else(|| {
+                            sess.screens
+                                .iter()
+                                .find(|s| s.get("role").and_then(|v| v.as_str()) == Some("controlled"))
+                                .map(|s| {
+                                    (
+                                        s.get("width").and_then(|v| v.as_i64()).unwrap_or(1920) as i32,
+                                        s.get("height").and_then(|v| v.as_i64()).unwrap_or(1080) as i32,
+                                    )
+                                })
+                                .unwrap_or((1920, 1080))
+                        });
+                    let engine = KvmControllerEngine::start(
+                        KvmControllerConfig {
+                            target_udp_addr,
+                            placement: sess.placement.clone(),
+                            edge_debounce_ms: sess.edge_debounce_ms,
+                            remote_width: rw,
+                            remote_height: rh,
+                        },
+                        self.kvm_tx_packets.clone(),
+                    );
+                    *guard = Some((sess.session_id, engine));
+                }
+            }
+            _ => {
+                if let Some((_, mut old)) = guard.take() {
+                    old.shutdown();
+                }
+            }
+        }
     }
 
     pub async fn set_kvm_service_enabled(&self, enabled: bool) -> Result<u16, String> {
@@ -154,6 +230,12 @@ impl AppState {
             {
                 let mut cli_guard = self.kvm_relay_client.lock().await;
                 *cli_guard = None;
+            }
+            {
+                let mut eng_guard = self.kvm_controller_engine.lock().await;
+                if let Some((_, mut eng)) = eng_guard.take() {
+                    eng.shutdown();
+                }
             }
             {
                 let mut srv_guard = self.kvm_relay_server.lock().await;
@@ -250,12 +332,28 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|g| g.clone());
+        let controller_engine_state = match self.kvm_controller_engine.try_lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some((_, eng)) => {
+                    if eng.is_permission_denied() {
+                        "permission_denied"
+                    } else if eng.is_remote_active() {
+                        "remote_active"
+                    } else {
+                        "running"
+                    }
+                }
+                None => "idle",
+            },
+            Err(_) => "idle",
+        };
         json!({
             "layout": layout,
             "service_enabled": service_enabled,
             "udp_port": self.core.kvm_udp_port.load(Ordering::Relaxed),
             "local_screen": { "width": sw, "height": sh },
             "accessibility_granted": check_accessibility_permission(),
+            "controller_engine_state": controller_engine_state,
             "eligible_peers": self.core.list_cached_kvm_peers(),
             "session": session,
             "pending_incoming": pending_incoming,
@@ -335,6 +433,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/ipc/kvm.session.respond", post(kvm_session_respond_handler))
         .route("/ipc/kvm.session.stop", post(kvm_session_stop_handler))
         .route("/ipc/kvm.send_input", post(kvm_send_input_handler))
+        .route("/ipc/kvm.open_accessibility", post(kvm_open_accessibility_handler))
         .route("/kvm/ws", get(kvm_ws_handler))
         .route("/ipc/cmd_scan_or_join_room", post(scan_or_join_handler))
         .route("/ipc/cmd_update_desktop_prefs", post(update_prefs_handler))
@@ -1294,6 +1393,7 @@ async fn hw_open_usb_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -
 }
 
 async fn kvm_get_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.sync_kvm_controller_engine().await;
     if state.core.kvm_service_enabled.load(Ordering::Relaxed) {
         let should_probe = state
             .core
@@ -1546,8 +1646,19 @@ async fn kvm_session_stop_handler(State(state): State<Arc<AppState>>, bytes: Byt
         let mut cli_guard = state.kvm_relay_client.lock().await;
         *cli_guard = None;
     }
+    {
+        let mut eng_guard = state.kvm_controller_engine.lock().await;
+        if let Some((_, mut eng)) = eng_guard.take() {
+            eng.shutdown();
+        }
+    }
     let _ = state.core.stop_kvm_session(reason).await;
     Json(ApiResponse::ok(json!({ "stopped": true }))).into_response()
+}
+
+async fn kvm_open_accessibility_handler() -> Response {
+    let opened = open_accessibility_settings();
+    Json(ApiResponse::ok(json!({ "opened": opened }))).into_response()
 }
 
 #[derive(Deserialize)]

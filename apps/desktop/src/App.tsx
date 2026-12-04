@@ -412,11 +412,12 @@ export default function App() {
     height: 1440,
   });
   const [kvmAccessibilityGranted, setKvmAccessibilityGranted] = useState(true);
+  const [kvmEngineState, setKvmEngineState] = useState<'idle' | 'running' | 'remote_active' | 'permission_denied'>('idle');
   const [kvmEligiblePeers, setKvmEligiblePeers] = useState<KvmPeerProbe[]>([]);
   const [kvmProbing, setKvmProbing] = useState(false);
   const [kvmSelectedPeerId, setKvmSelectedPeerId] = useState('');
   const [kvmPlacement, setKvmPlacement] = useState<KvmPlacement>('right');
-  const [kvmEdgeDebounceMs, setKvmEdgeDebounceMs] = useState(120);
+  const [kvmEdgeDebounceMs, setKvmEdgeDebounceMs] = useState(80);
   const [kvmClipboardSync, setKvmClipboardSync] = useState(true);
   const [kvmSession, setKvmSession] = useState<KvmActiveSession | null>(null);
   const [kvmPendingIncoming, setKvmPendingIncoming] = useState<KvmSessionOffer | null>(null);
@@ -638,11 +639,17 @@ export default function App() {
         if (typeof d.accessibility_granted === 'boolean') {
           setKvmAccessibilityGranted(d.accessibility_granted);
         }
+        if (typeof d.controller_engine_state === 'string') {
+          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'remote_active' | 'permission_denied');
+        }
         if (Array.isArray(d.eligible_peers)) {
           setKvmEligiblePeers(d.eligible_peers as KvmPeerProbe[]);
         }
         setKvmSession((d.session as KvmActiveSession) || null);
         setKvmPendingIncoming((d.pending_incoming as KvmSessionOffer) || null);
+        if (typeof d.controller_engine_state === 'string') {
+          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'remote_active' | 'permission_denied');
+        }
         setKvmTxPackets(Number(d.tx_packets || 0));
         setKvmRxPackets(Number(d.rx_packets || 0));
       }
@@ -904,6 +911,21 @@ export default function App() {
     top: '上方',
     bottom: '下方',
   };
+  const oppositePlacementTextMap: Record<KvmPlacement, string> = {
+    left: '右侧',
+    right: '左侧',
+    top: '下方',
+    bottom: '上方',
+  };
+
+  const openAccessibilitySettings = async () => {
+    try {
+      await fetch(`${API_BASE}/ipc/kvm.open_accessibility`, { method: 'POST' });
+      showToast('已打开系统「辅助功能」设置，请勾选 whoosh! 后重试', 'info');
+    } catch {
+      showToast('请手动前往「系统设置 → 隐私与安全性 → 辅助功能」勾选 whoosh!', 'info');
+    }
+  };
 
   const formatLatencyBadge = (peer: KvmPeerProbe) => {
     if (!peer.reachable || peer.latency_ms == null) {
@@ -935,6 +957,9 @@ export default function App() {
         }
         setKvmSession((d.session as KvmActiveSession) || null);
         setKvmPendingIncoming((d.pending_incoming as KvmSessionOffer) || null);
+        if (typeof d.controller_engine_state === 'string') {
+          setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'remote_active' | 'permission_denied');
+        }
         showToast(target ? '跨屏服务已开启，正在探测可跨屏设备' : '跨屏服务已关闭', target ? 'success' : 'info');
       } else {
         showToast(res.message || '切换跨屏服务失败', 'error');
@@ -3115,7 +3140,7 @@ export default function App() {
         const selectedPeer = kvmEligiblePeers.find((p) => p.peer_id === kvmSelectedPeerId) || null;
         const activePlacement: KvmPlacement = kvmSession?.placement || kvmPlacement;
         const isVertical = activePlacement === 'top' || activePlacement === 'bottom';
-        const peerBeforeLocal = activePlacement === 'left' || activePlacement === 'top';
+        const controlledFirst = activePlacement === 'left' || activePlacement === 'top';
         const isController = kvmSession?.role === 'controller';
 
         return (
@@ -3126,7 +3151,7 @@ export default function App() {
               <div>
                 <h3 style={{ margin: '0 0 4px' }}>跨屏键鼠接力服务</h3>
                 <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  本机分辨率：{kvmLocalScreen.width} × {kvmLocalScreen.height}
+                  本机逻辑分辨率：{kvmLocalScreen.width} × {kvmLocalScreen.height}
                   {kvmServiceEnabled && kvmUdpPort > 0 && (
                     <> · UDP 接力端口：<code>{kvmUdpPort}</code></>
                   )}
@@ -3146,9 +3171,19 @@ export default function App() {
               </button>
             </div>
 
-            {!kvmAccessibilityGranted && (
-              <div className="origin-hint-box warn" style={{ marginTop: 12 }}>
-                提示：当前应用尚未获得 macOS「辅助功能 (Accessibility)」系统权限，作为被控端接收键鼠注入时可能无法移动系统光标。请前往「系统设置 → 隐私与安全性 → 辅助功能」勾选 whoosh!。
+            {(!kvmAccessibilityGranted || kvmEngineState === 'permission_denied') && (
+              <div className="origin-hint-box warn" style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span>
+                  提示：当前应用尚未获得 macOS「辅助功能 (Accessibility)」系统权限，跨屏边缘自动滑入与远程键鼠注入需要该权限。
+                </span>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  style={{ padding: '6px 12px', fontSize: 12 }}
+                  onClick={() => void openAccessibilitySettings()}
+                >
+                  前往系统设置开启辅助功能权限
+                </button>
               </div>
             )}
 
@@ -3159,7 +3194,7 @@ export default function App() {
                   <li>先在本机与目标设备分别点击开启跨屏服务；</li>
                   <li>查看局域网内可跨屏的桌面设备与实时延迟测速；</li>
                   <li>选择目标设备并设置屏幕相对方位编排，点击「开始跨屏」；</li>
-                  <li>待目标设备在弹窗中确认接受编排后，即可进行跨屏键鼠操作。</li>
+                  <li>待目标设备确认接受编排后，直接将鼠标移向对应屏幕边缘即可无缝滑入控制。</li>
                 </ol>
                 <button
                   type="button"
@@ -3174,7 +3209,26 @@ export default function App() {
           </div>
 
           {/* 2. Active Cross-Screen Session Card */}
-          {kvmServiceEnabled && kvmSession?.status === 'active' && (
+          {kvmServiceEnabled && kvmSession?.status === 'active' && (() => {
+            const controllerName = isController ? `${deviceName || '本机'} (本机)` : kvmSession.peer_name;
+            const controlledName = isController ? kvmSession.peer_name : `${deviceName || '本机'} (本机)`;
+            const controllerBox = (
+              <div className="kvm-screen-box controller">
+                <strong style={{ fontSize: 14 }}>{controllerName}</strong>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  主控端{isController ? ` · ${kvmLocalScreen.width}×${kvmLocalScreen.height}` : ''}
+                </span>
+              </div>
+            );
+            const controlledBox = (
+              <div className="kvm-screen-box controlled">
+                <strong style={{ fontSize: 14 }}>{controlledName}</strong>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  被控端{!isController ? ` · ${kvmLocalScreen.width}×${kvmLocalScreen.height}` : ''}
+                </span>
+              </div>
+            );
+            return (
             <div className="soft-card" style={{ marginBottom: 14 }} data-testid="desk-kvm-active-session">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -3199,129 +3253,142 @@ export default function App() {
               </div>
 
               <div className={`kvm-canvas ${isVertical ? 'vertical' : ''}`} style={{ minHeight: 160, marginBottom: 14 }}>
-                {peerBeforeLocal ? (
+                {controlledFirst ? (
                   <>
-                    <div className={`kvm-screen-box ${isController ? 'controlled' : 'controller'}`}>
-                      <strong style={{ fontSize: 14 }}>{kvmSession.peer_name}</strong>
-                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>{isController ? '被控端' : '主控端'}</span>
-                    </div>
-                    <span className="kvm-edge-connector">跨屏通道已连通</span>
-                    <div className={`kvm-screen-box ${isController ? 'controller' : 'controlled'}`}>
-                      <strong style={{ fontSize: 14 }}>{deviceName || '本机'}</strong>
-                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                        {isController ? '主控端' : '被控端'} · {kvmLocalScreen.width}×{kvmLocalScreen.height}
-                      </span>
-                    </div>
+                    {controlledBox}
+                    <span className="kvm-edge-connector">被控端在{placementTextMap[activePlacement]}</span>
+                    {controllerBox}
                   </>
                 ) : (
                   <>
-                    <div className={`kvm-screen-box ${isController ? 'controller' : 'controlled'}`}>
-                      <strong style={{ fontSize: 14 }}>{deviceName || '本机'}</strong>
-                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                        {isController ? '主控端' : '被控端'} · {kvmLocalScreen.width}×{kvmLocalScreen.height}
-                      </span>
-                    </div>
-                    <span className="kvm-edge-connector">跨屏通道已连通</span>
-                    <div className={`kvm-screen-box ${isController ? 'controlled' : 'controller'}`}>
-                      <strong style={{ fontSize: 14 }}>{kvmSession.peer_name}</strong>
-                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>{isController ? '被控端' : '主控端'}</span>
-                    </div>
+                    {controllerBox}
+                    <span className="kvm-edge-connector">被控端在{placementTextMap[activePlacement]}</span>
+                    {controlledBox}
                   </>
                 )}
               </div>
 
               {isController ? (
-                <div
-                  ref={kvmPadRef}
-                  tabIndex={0}
-                  data-testid="desk-kvm-control-pad"
-                  className={`kvm-control-pad ${kvmPointerLocked ? 'locked' : ''}`}
-                  onClick={() => {
-                    kvmPadRef.current?.focus();
-                    if (document.pointerLockElement !== kvmPadRef.current) {
-                      kvmPadRef.current?.requestPointerLock?.();
-                    }
-                  }}
-                  onContextMenu={(e) => e.preventDefault()}
-                  onMouseMove={(e) => {
-                    let dx = Math.round(e.movementX || 0);
-                    let dy = Math.round(e.movementY || 0);
-                    if (!kvmPointerLocked) {
-                      if (e.buttons === 0) {
-                        kvmLastMouseRef.current = null;
-                        return;
+                <>
+                  <div
+                    style={{
+                      background: kvmEngineState === 'remote_active' ? '#dcfce7' : kvmEngineState === 'permission_denied' ? '#fef3c7' : '#eff6ff',
+                      border: `1px solid ${kvmEngineState === 'remote_active' ? '#86efac' : kvmEngineState === 'permission_denied' ? '#fcd34d' : '#bfdbfe'}`,
+                      color: kvmEngineState === 'remote_active' ? '#166534' : kvmEngineState === 'permission_denied' ? '#78350f' : '#1e3a8a',
+                      borderRadius: 14,
+                      padding: '10px 14px',
+                      marginBottom: 12,
+                      fontSize: 13,
+                      fontWeight: 700,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span>
+                      {kvmEngineState === 'remote_active'
+                        ? `光标当前位于 ${kvmSession.peer_name} 屏幕上（向${oppositePlacementTextMap[activePlacement]}滑回或按 Ctrl+Alt+Shift+Esc 返回本机）`
+                        : kvmEngineState === 'permission_denied'
+                          ? '系统级边缘接力未生效：请先授予 macOS 辅助功能权限（仍可使用下方手动操控板）'
+                          : `系统级无缝跨屏已就绪：直接将鼠标移向本机屏幕「${placementTextMap[activePlacement]}」边缘即可滑入 ${kvmSession.peer_name}（已发送 ${kvmTxPackets} 包）`}
+                    </span>
+                  </div>
+
+                  <div
+                    ref={kvmPadRef}
+                    tabIndex={0}
+                    data-testid="desk-kvm-control-pad"
+                    className={`kvm-control-pad ${kvmPointerLocked ? 'locked' : ''}`}
+                    onClick={() => {
+                      kvmPadRef.current?.focus();
+                      if (document.pointerLockElement !== kvmPadRef.current) {
+                        kvmPadRef.current?.requestPointerLock?.();
                       }
-                      if (dx === 0 && dy === 0 && kvmLastMouseRef.current) {
-                        dx = Math.round(e.clientX - kvmLastMouseRef.current.x);
-                        dy = Math.round(e.clientY - kvmLastMouseRef.current.y);
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onMouseMove={(e) => {
+                      let dx = Math.round(e.movementX || 0);
+                      let dy = Math.round(e.movementY || 0);
+                      if (!kvmPointerLocked) {
+                        if (e.buttons === 0) {
+                          kvmLastMouseRef.current = null;
+                          return;
+                        }
+                        if (dx === 0 && dy === 0 && kvmLastMouseRef.current) {
+                          dx = Math.round(e.clientX - kvmLastMouseRef.current.x);
+                          dy = Math.round(e.clientY - kvmLastMouseRef.current.y);
+                        }
+                        kvmLastMouseRef.current = { x: e.clientX, y: e.clientY };
                       }
+                      if (dx !== 0 || dy !== 0) {
+                        sendKvmInputEvent({ kind: 1, dx, dy });
+                      }
+                    }}
+                    onMouseDown={(e) => {
                       kvmLastMouseRef.current = { x: e.clientX, y: e.clientY };
-                    }
-                    if (dx !== 0 || dy !== 0) {
-                      sendKvmInputEvent({ kind: 1, dx, dy });
-                    }
-                  }}
-                  onMouseDown={(e) => {
-                    kvmLastMouseRef.current = { x: e.clientX, y: e.clientY };
-                    if (!kvmPointerLocked && e.button !== 0) return;
-                    const kind = e.button === 2 ? 5 : e.button === 1 ? 6 : 4;
-                    sendKvmInputEvent({ kind, modifiers: 1 });
-                  }}
-                  onMouseUp={(e) => {
-                    kvmLastMouseRef.current = null;
-                    if (!kvmPointerLocked && e.button !== 0) return;
-                    const kind = e.button === 2 ? 5 : e.button === 1 ? 6 : 4;
-                    sendKvmInputEvent({ kind, modifiers: 2 });
-                  }}
-                  onWheel={(e) => {
-                    if (!kvmPointerLocked) return;
-                    const wheel = Math.round(-e.deltaY);
-                    if (wheel !== 0) {
-                      sendKvmInputEvent({ kind: 2, wheel });
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.ctrlKey && e.altKey && e.shiftKey && e.key === 'Escape') return;
-                    if (!kvmPointerLocked) return;
-                    const keycode = mapWebCodeToMacKeycode(e.code);
-                    if (keycode != null) {
-                      e.preventDefault();
-                      sendKvmInputEvent({ kind: 7, keycode });
-                    }
-                  }}
-                  onKeyUp={(e) => {
-                    if (!kvmPointerLocked) return;
-                    const keycode = mapWebCodeToMacKeycode(e.code);
-                    if (keycode != null) {
-                      e.preventDefault();
-                      sendKvmInputEvent({ kind: 8, keycode });
-                    }
-                  }}
-                >
-                  <div style={{ fontWeight: 800, fontSize: 15, marginBottom: 6 }}>
-                    {kvmPointerLocked
-                      ? `已锁定光标并实时接力至 ${kvmSession.peer_name}`
-                      : `点击此处进入实时跨屏操控（发送至 ${kvmSession.peer_name}）`}
+                      if (!kvmPointerLocked && e.button !== 0) return;
+                      const kind = e.button === 2 ? 5 : e.button === 1 ? 6 : 4;
+                      sendKvmInputEvent({ kind, modifiers: 1 });
+                    }}
+                    onMouseUp={(e) => {
+                      kvmLastMouseRef.current = null;
+                      if (!kvmPointerLocked && e.button !== 0) return;
+                      const kind = e.button === 2 ? 5 : e.button === 1 ? 6 : 4;
+                      sendKvmInputEvent({ kind, modifiers: 2 });
+                    }}
+                    onWheel={(e) => {
+                      if (!kvmPointerLocked) return;
+                      const wheel = Math.round(-e.deltaY);
+                      if (wheel !== 0) {
+                        sendKvmInputEvent({ kind: 2, wheel });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.ctrlKey && e.altKey && e.shiftKey && e.key === 'Escape') return;
+                      if (!kvmPointerLocked) return;
+                      const keycode = mapWebCodeToMacKeycode(e.code);
+                      if (keycode != null) {
+                        e.preventDefault();
+                        sendKvmInputEvent({ kind: 7, keycode });
+                      }
+                    }}
+                    onKeyUp={(e) => {
+                      if (!kvmPointerLocked) return;
+                      const keycode = mapWebCodeToMacKeycode(e.code);
+                      if (keycode != null) {
+                        e.preventDefault();
+                        sendKvmInputEvent({ kind: 8, keycode });
+                      }
+                    }}
+                  >
+                    <div style={{ fontWeight: 800, fontSize: 14, marginBottom: 4 }}>
+                      {kvmPointerLocked
+                        ? `已锁定窗口光标并实时接力至 ${kvmSession.peer_name}`
+                        : `备选：窗口内手动操控板（点击进入操控，发送至 ${kvmSession.peer_name}）`}
+                    </div>
+                    <div style={{ fontSize: 12, opacity: 0.85 }}>
+                      {kvmPointerLocked
+                        ? `按 Esc 退出窗口锁定 · 已发送 ${kvmTxPackets} 个实时键鼠指令`
+                        : `支持鼠标移动、点击、滚轮与键盘同步 · 已发送 ${kvmTxPackets} 个指令`}
+                    </div>
                   </div>
-                  <div style={{ fontSize: 12, opacity: 0.85 }}>
-                    {kvmPointerLocked
-                      ? `按 Esc 退出光标锁定 · 已发送 ${kvmTxPackets} 个实时键鼠指令`
-                      : `支持鼠标移动、点击、滚轮与键盘同步（若浏览器未锁定光标可按住拖动） · 已发送 ${kvmTxPackets} 个指令`}
-                  </div>
-                </div>
+                </>
               ) : (
                 <div style={{ background: '#fff', borderRadius: 16, padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                   <div>
                     <div style={{ fontWeight: 700, fontSize: 14 }}>正在接收来自 {kvmSession.peer_name} 的跨屏操作</div>
                     <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
-                      已接收并执行 {kvmRxPackets} 个键鼠控制指令 · 方位：{placementTextMap[kvmSession.placement] || '右侧'}
+                      本机位于主控端「{placementTextMap[activePlacement]}」（光标向{oppositePlacementTextMap[activePlacement]}滑出可返回主控端）· 已执行 {kvmRxPackets} 个键鼠指令
                     </div>
                   </div>
                   <span className="kvm-latency-badge fast">实时接管中</span>
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* 3. Eligible Peers & Latency Card */}
           {kvmServiceEnabled && kvmSession?.status !== 'active' && (
@@ -3419,7 +3486,7 @@ export default function App() {
                   </div>
 
                   <div className={`kvm-canvas ${isVertical ? 'vertical' : ''}`} style={{ marginBottom: 14 }}>
-                    {peerBeforeLocal ? (
+                    {controlledFirst ? (
                       <>
                         <div className="kvm-screen-box controlled">
                           <strong style={{ fontSize: 14 }}>{selectedPeer.remark?.trim() || selectedPeer.display_name}</strong>
@@ -3457,14 +3524,14 @@ export default function App() {
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 700 }}>防误触边缘阈值：</span>
-                      {[80, 120, 200].map((ms) => (
+                      {[0, 80, 120, 200].map((ms) => (
                         <button
                           key={ms}
                           type="button"
                           className={`origin-chip ${kvmEdgeDebounceMs === ms ? 'active' : ''}`}
                           onClick={() => setKvmEdgeDebounceMs(ms)}
                         >
-                          {ms} ms
+                          {ms === 0 ? '0 ms (即时)' : `${ms} ms`}
                         </button>
                       ))}
                     </div>

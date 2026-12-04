@@ -53,49 +53,80 @@ pub fn validate_kvm_layout(screens: &[ScreenRect]) -> Result<(), WhooshErrorCode
     Ok(())
 }
 
+/// Returns `(origin_x, origin_y, width, height)` in CoreGraphics logical display points.
+pub fn primary_display_logical_bounds() -> (f64, f64, f64, f64) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_hid::main_display_bounds()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (0.0, 0.0, 2560.0, 1440.0)
+    }
+}
+
 /// Query real attached local display configuration (with clean fallback to primary host display).
 pub fn probe_local_kvm_layout() -> KvmLayoutConfig {
     let host = real_host_display_name();
     let mut screens = Vec::new();
 
     #[cfg(target_os = "macos")]
-    if let Ok(out) = std::process::Command::new("system_profiler")
-        .args(["SPDisplaysDataType", "-json"])
-        .output()
     {
-        if out.status.success() {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                if let Some(gpus) = v.get("SPDisplaysDataType").and_then(|g| g.as_array()) {
-                    let mut x_cursor = 0i32;
-                    let mut idx = 1usize;
-                    for gpu in gpus {
-                        if let Some(ndrv) = gpu.get("spdisplays_ndrvs").and_then(|d| d.as_array()) {
-                            for disp in ndrv {
-                                let name = disp
-                                    .get("_name")
-                                    .and_then(|n| n.as_str())
-                                    .unwrap_or("Display");
-                                let res = disp
-                                    .get("_spdisplays_resolution")
-                                    .and_then(|r| r.as_str())
-                                    .unwrap_or("2560 x 1440");
-                                let (w, h) = parse_resolution_pair(res);
-                                screens.push(ScreenRect {
-                                    id: format!("disp-{idx}"),
-                                    label: format!("{host} · {name}"),
-                                    role: if idx == 1 {
-                                        "controller".into()
-                                    } else {
-                                        "local_secondary".into()
-                                    },
-                                    x: x_cursor,
-                                    y: 0,
-                                    width: w,
-                                    height: h,
-                                    edge_hint: format!("{w} × {h} · 本机显示器"),
-                                });
-                                x_cursor += w;
-                                idx += 1;
+        let (ox, oy, lw, lh) = primary_display_logical_bounds();
+        if lw > 320.0 && lh > 240.0 {
+            screens.push(ScreenRect {
+                id: "disp-1".into(),
+                label: format!("{host} (主显示器)"),
+                role: "controller".into(),
+                x: ox as i32,
+                y: oy as i32,
+                width: lw as i32,
+                height: lh as i32,
+                edge_hint: format!("{} × {} · 本机逻辑分辨率", lw as i32, lh as i32),
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if screens.is_empty() {
+        if let Ok(out) = std::process::Command::new("system_profiler")
+            .args(["SPDisplaysDataType", "-json"])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(gpus) = v.get("SPDisplaysDataType").and_then(|g| g.as_array()) {
+                        let mut x_cursor = 0i32;
+                        let mut idx = 1usize;
+                        for gpu in gpus {
+                            if let Some(ndrv) = gpu.get("spdisplays_ndrvs").and_then(|d| d.as_array()) {
+                                for disp in ndrv {
+                                    let name = disp
+                                        .get("_name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("Display");
+                                    let res = disp
+                                        .get("_spdisplays_resolution")
+                                        .and_then(|r| r.as_str())
+                                        .unwrap_or("2560 x 1440");
+                                    let (w, h) = parse_resolution_pair(res);
+                                    screens.push(ScreenRect {
+                                        id: format!("disp-{idx}"),
+                                        label: format!("{host} · {name}"),
+                                        role: if idx == 1 {
+                                            "controller".into()
+                                        } else {
+                                            "local_secondary".into()
+                                        },
+                                        x: x_cursor,
+                                        y: 0,
+                                        width: w,
+                                        height: h,
+                                        edge_hint: format!("{w} × {h} · 本机显示器"),
+                                    });
+                                    x_cursor += w;
+                                    idx += 1;
+                                }
                             }
                         }
                     }
@@ -120,7 +151,7 @@ pub fn probe_local_kvm_layout() -> KvmLayoutConfig {
     KvmLayoutConfig {
         master_enabled: false,
         clipboard_sync: true,
-        edge_debounce_ms: 120,
+        edge_debounce_ms: 80,
         panic_hotkey: "Ctrl+Alt+Shift+Esc".into(),
         screens,
     }
@@ -219,6 +250,8 @@ impl KvmInputSink for RecordingInputSink {
 pub struct OsInputSink {
     pub inject_os: bool,
     pub active_gate: Arc<AtomicBool>,
+    pub left_down: AtomicBool,
+    pub right_down: AtomicBool,
     pub panic_releases: AtomicU64,
     pub total_applied: AtomicU64,
 }
@@ -234,6 +267,8 @@ impl OsInputSink {
         Self {
             inject_os,
             active_gate: Arc::new(AtomicBool::new(true)),
+            left_down: AtomicBool::new(false),
+            right_down: AtomicBool::new(false),
             panic_releases: AtomicU64::new(0),
             total_applied: AtomicU64::new(0),
         }
@@ -243,18 +278,42 @@ impl OsInputSink {
         Self {
             inject_os,
             active_gate,
+            left_down: AtomicBool::new(false),
+            right_down: AtomicBool::new(false),
             panic_releases: AtomicU64::new(0),
             total_applied: AtomicU64::new(0),
         }
     }
 
     fn dispatch_os(&self, datagram: KvmDatagram) -> Result<(), String> {
+        match datagram.kind {
+            4 => {
+                if datagram.modifiers == 1 {
+                    self.left_down.store(true, Ordering::Relaxed);
+                } else if datagram.modifiers == 2 || datagram.modifiers == 0 {
+                    self.left_down.store(false, Ordering::Relaxed);
+                }
+            }
+            5 => {
+                if datagram.modifiers == 1 {
+                    self.right_down.store(true, Ordering::Relaxed);
+                } else if datagram.modifiers == 2 || datagram.modifiers == 0 {
+                    self.right_down.store(false, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+
         if !self.inject_os {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
         {
-            macos_hid::inject(datagram);
+            macos_hid::inject(
+                datagram,
+                self.left_down.load(Ordering::Relaxed),
+                self.right_down.load(Ordering::Relaxed),
+            );
         }
         #[cfg(target_os = "windows")]
         {
@@ -275,6 +334,8 @@ impl KvmInputSink for OsInputSink {
         }
         self.total_applied.fetch_add(1, Ordering::Relaxed);
         if datagram.kind == 0xFF {
+            self.left_down.store(false, Ordering::Relaxed);
+            self.right_down.store(false, Ordering::Relaxed);
             self.panic_releases.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -297,10 +358,96 @@ pub fn check_accessibility_permission() -> bool {
     }
 }
 
+pub fn open_accessibility_settings() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KvmControllerConfig {
+    pub target_udp_addr: SocketAddr,
+    pub placement: String,
+    pub edge_debounce_ms: u32,
+    pub remote_width: i32,
+    pub remote_height: i32,
+}
+
+pub struct KvmControllerEngine {
+    running: Arc<AtomicBool>,
+    remote_active: Arc<AtomicBool>,
+    permission_denied: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KvmControllerEngine {
+    pub fn start(cfg: KvmControllerConfig, tx_packets: Arc<AtomicU64>) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let remote_active = Arc::new(AtomicBool::new(false));
+        let permission_denied = Arc::new(AtomicBool::new(false));
+
+        #[cfg(target_os = "macos")]
+        let thread = {
+            let r = running.clone();
+            let ra = remote_active.clone();
+            let pd = permission_denied.clone();
+            Some(std::thread::spawn(move || {
+                macos_hid::run_controller_tap(cfg, r, ra, pd, tx_packets);
+            }))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let thread = {
+            let _ = (cfg, tx_packets);
+            None
+        };
+
+        Self {
+            running,
+            remote_active,
+            permission_denied,
+            thread,
+        }
+    }
+
+    pub fn is_remote_active(&self) -> bool {
+        self.remote_active.load(Ordering::Relaxed)
+    }
+
+    pub fn is_permission_denied(&self) -> bool {
+        self.permission_denied.load(Ordering::Relaxed)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for KvmControllerEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_hid {
     use std::ffi::c_void;
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
     use whoosh_protocol::KvmDatagram;
+
+    use super::{EdgeDwellTracker, KvmControllerConfig};
 
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -309,10 +456,34 @@ mod macos_hid {
         y: f64,
     }
 
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+        fn CGDisplayHideCursor(display: u32) -> i32;
+        fn CGDisplayShowCursor(display: u32) -> i32;
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGEventGetFlags(event: *const c_void) -> u64;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             mouse_type: u32,
@@ -331,25 +502,130 @@ mod macos_hid {
             key_down: bool,
         ) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void,
+            user_info: *mut c_void,
+        ) -> *mut c_void;
+        fn CGEventTapEnable(tap: *mut c_void, enable: bool);
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
         fn CFRelease(cf: *const c_void);
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: *mut c_void,
+            order: isize,
+        ) -> *mut c_void;
+        fn CFMachPortInvalidate(port: *mut c_void);
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: bool,
+        ) -> i32;
     }
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
     const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
     const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
     const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CG_EVENT_KEY_UP: u32 = 11;
+    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+    const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFFFFFE;
+
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
     const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
     const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
     const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS1: u32 = 11;
+    const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1: u32 = 96;
+    const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2: u32 = 97;
+
+    const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+    const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+    pub fn main_display_bounds() -> (f64, f64, f64, f64) {
+        unsafe {
+            let rect = CGDisplayBounds(CGMainDisplayID());
+            if rect.size.width > 100.0 && rect.size.height > 100.0 {
+                (
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                )
+            } else {
+                (0.0, 0.0, 2560.0, 1440.0)
+            }
+        }
+    }
+
+    fn modifiers_to_cg_flags(mods: u16) -> u64 {
+        let mut flags = 0u64;
+        if (mods & 1) != 0 {
+            flags |= K_CG_EVENT_FLAG_MASK_SHIFT;
+        }
+        if (mods & 2) != 0 {
+            flags |= K_CG_EVENT_FLAG_MASK_CONTROL;
+        }
+        if (mods & 4) != 0 {
+            flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE;
+        }
+        if (mods & 8) != 0 {
+            flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
+        }
+        flags
+    }
+
+    fn cg_flags_to_modifiers(flags: u64) -> u16 {
+        let mut mods = 0u16;
+        if (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0 {
+            mods |= 1;
+        }
+        if (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0 {
+            mods |= 2;
+        }
+        if (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0 {
+            mods |= 4;
+        }
+        if (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0 {
+            mods |= 8;
+        }
+        mods
+    }
+
+    fn clamp_to_main_display(mut pt: CGPoint) -> CGPoint {
+        let (ox, oy, w, h) = main_display_bounds();
+        pt.x = pt.x.clamp(ox, ox + w - 1.0);
+        pt.y = pt.y.clamp(oy, oy + h - 1.0);
+        pt
+    }
 
     fn post_mouse_button(down_type: u32, up_type: u32, button: u32, modifiers: u16) {
         unsafe {
@@ -357,7 +633,7 @@ mod macos_hid {
             if cur_ev.is_null() {
                 return;
             }
-            let pt = CGEventGetLocation(cur_ev);
+            let pt = clamp_to_main_display(CGEventGetLocation(cur_ev));
             CFRelease(cur_ev);
             if modifiers == 0 || modifiers == 1 {
                 let down = CGEventCreateMouseEvent(std::ptr::null(), down_type, pt, button);
@@ -376,7 +652,7 @@ mod macos_hid {
         }
     }
 
-    pub fn inject(dg: KvmDatagram) {
+    pub fn inject(dg: KvmDatagram, left_down: bool, right_down: bool) {
         unsafe {
             match dg.kind {
                 1 => {
@@ -388,12 +664,18 @@ mod macos_hid {
                     CFRelease(cur_ev);
                     pt.x += dg.dx as f64;
                     pt.y += dg.dy as f64;
-                    let move_ev = CGEventCreateMouseEvent(
-                        std::ptr::null(),
-                        K_CG_EVENT_MOUSE_MOVED,
-                        pt,
-                        K_CG_MOUSE_BUTTON_LEFT,
-                    );
+                    pt = clamp_to_main_display(pt);
+                    let (ev_type, btn) = if left_down {
+                        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+                    } else if right_down {
+                        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+                    } else {
+                        (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+                    };
+                    if !left_down && !right_down {
+                        CGWarpMouseCursorPosition(pt);
+                    }
+                    let move_ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
                     if !move_ev.is_null() {
                         CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
                         CFRelease(move_ev);
@@ -407,17 +689,28 @@ mod macos_hid {
                         dg.wheel as i32,
                     );
                     if !scroll_ev.is_null() {
+                        if dg.dx != 0 {
+                            CGEventSetIntegerValueField(
+                                scroll_ev,
+                                K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2,
+                                dg.dx as i64,
+                            );
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, scroll_ev);
                         CFRelease(scroll_ev);
                     }
                 }
                 3 => {
+                    let flags = modifiers_to_cg_flags(dg.modifiers);
                     let down_ev = CGEventCreateKeyboardEvent(
                         std::ptr::null(),
                         (dg.keycode & 0xFFFF) as u16,
                         true,
                     );
                     if !down_ev.is_null() {
+                        if flags != 0 {
+                            CGEventSetFlags(down_ev, flags);
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
                         CFRelease(down_ev);
                     }
@@ -427,6 +720,9 @@ mod macos_hid {
                         false,
                     );
                     if !up_ev.is_null() {
+                        if flags != 0 {
+                            CGEventSetFlags(up_ev, flags);
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
                         CFRelease(up_ev);
                     }
@@ -450,29 +746,435 @@ mod macos_hid {
                     dg.modifiers,
                 ),
                 7 => {
+                    let flags = modifiers_to_cg_flags(dg.modifiers);
                     let down_ev = CGEventCreateKeyboardEvent(
                         std::ptr::null(),
                         (dg.keycode & 0xFFFF) as u16,
                         true,
                     );
                     if !down_ev.is_null() {
+                        if flags != 0 {
+                            CGEventSetFlags(down_ev, flags);
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, down_ev);
                         CFRelease(down_ev);
                     }
                 }
                 8 => {
+                    let flags = modifiers_to_cg_flags(dg.modifiers);
                     let up_ev = CGEventCreateKeyboardEvent(
                         std::ptr::null(),
                         (dg.keycode & 0xFFFF) as u16,
                         false,
                     );
                     if !up_ev.is_null() {
+                        if flags != 0 {
+                            CGEventSetFlags(up_ev, flags);
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, up_ev);
                         CFRelease(up_ev);
                     }
                 }
+                9 => {
+                    let (ox, oy, w, h) = main_display_bounds();
+                    let nx = (dg.dx as f64 / 10000.0).clamp(0.0, 1.0);
+                    let ny = (dg.dy as f64 / 10000.0).clamp(0.0, 1.0);
+                    let pt = clamp_to_main_display(CGPoint {
+                        x: ox + w * nx,
+                        y: oy + h * ny,
+                    });
+                    CGWarpMouseCursorPosition(pt);
+                    let move_ev = CGEventCreateMouseEvent(
+                        std::ptr::null(),
+                        K_CG_EVENT_MOUSE_MOVED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                    );
+                    if !move_ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
+                        CFRelease(move_ev);
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    struct TapState {
+        tap: *mut c_void,
+        socket: UdpSocket,
+        target_addr: SocketAddr,
+        placement: String,
+        edge_debounce_ms: u32,
+        remote_w: f64,
+        remote_h: f64,
+        remote_x: f64,
+        remote_y: f64,
+        lock_pt: CGPoint,
+        dwell: EdgeDwellTracker,
+        remote_active: Arc<AtomicBool>,
+        tx_packets: Arc<AtomicU64>,
+    }
+
+    impl TapState {
+        fn send_dg(&self, dg: KvmDatagram) {
+            let raw = dg.encode();
+            if self.socket.send_to(&raw, self.target_addr).is_ok() {
+                self.tx_packets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn enter_remote(&mut self, local_pt: CGPoint, ox: f64, oy: f64, lw: f64, lh: f64) {
+            let y_ratio = ((local_pt.y - oy) / lh).clamp(0.0, 1.0);
+            let x_ratio = ((local_pt.x - ox) / lw).clamp(0.0, 1.0);
+            let (rx, ry, anchor) = match self.placement.as_str() {
+                "left" => (
+                    (self.remote_w - 4.0).max(1.0),
+                    y_ratio * self.remote_h,
+                    CGPoint {
+                        x: ox + 2.0,
+                        y: local_pt.y,
+                    },
+                ),
+                "top" => (
+                    x_ratio * self.remote_w,
+                    (self.remote_h - 4.0).max(1.0),
+                    CGPoint {
+                        x: local_pt.x,
+                        y: oy + 2.0,
+                    },
+                ),
+                "bottom" => (
+                    x_ratio * self.remote_w,
+                    3.0,
+                    CGPoint {
+                        x: local_pt.x,
+                        y: oy + lh - 3.0,
+                    },
+                ),
+                _ => (
+                    3.0,
+                    y_ratio * self.remote_h,
+                    CGPoint {
+                        x: ox + lw - 3.0,
+                        y: local_pt.y,
+                    },
+                ),
+            };
+            self.remote_x = rx.clamp(0.0, (self.remote_w - 1.0).max(0.0));
+            self.remote_y = ry.clamp(0.0, (self.remote_h - 1.0).max(0.0));
+            self.lock_pt = anchor;
+            let norm_x = ((self.remote_x / self.remote_w.max(1.0)) * 10000.0).round() as i16;
+            let norm_y = ((self.remote_y / self.remote_h.max(1.0)) * 10000.0).round() as i16;
+            self.send_dg(KvmDatagram {
+                kind: 9,
+                dx: norm_x,
+                dy: norm_y,
+                wheel: 0,
+                keycode: 0,
+                modifiers: 0,
+            });
+            unsafe {
+                CGAssociateMouseAndMouseCursorPosition(false);
+                CGWarpMouseCursorPosition(anchor);
+                CGDisplayHideCursor(CGMainDisplayID());
+            }
+            self.remote_active.store(true, Ordering::SeqCst);
+        }
+
+        fn exit_remote_to_local(&mut self, ox: f64, oy: f64, lw: f64, lh: f64) {
+            let x_ratio = (self.remote_x / self.remote_w.max(1.0)).clamp(0.0, 1.0);
+            let y_ratio = (self.remote_y / self.remote_h.max(1.0)).clamp(0.0, 1.0);
+            let return_pt = match self.placement.as_str() {
+                "left" => CGPoint {
+                    x: ox + 8.0,
+                    y: oy + y_ratio * lh,
+                },
+                "top" => CGPoint {
+                    x: ox + x_ratio * lw,
+                    y: oy + 8.0,
+                },
+                "bottom" => CGPoint {
+                    x: ox + x_ratio * lw,
+                    y: oy + lh - 8.0,
+                },
+                _ => CGPoint {
+                    x: ox + lw - 8.0,
+                    y: oy + y_ratio * lh,
+                },
+            };
+            self.remote_active.store(false, Ordering::SeqCst);
+            self.dwell.dwell_started_at = None;
+            unsafe {
+                CGWarpMouseCursorPosition(return_pt);
+                CGAssociateMouseAndMouseCursorPosition(true);
+                CGDisplayShowCursor(CGMainDisplayID());
+            }
+        }
+    }
+
+    extern "C" fn tap_callback(
+        _proxy: *mut c_void,
+        ev_type: u32,
+        event: *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void {
+        if user_info.is_null() {
+            return event;
+        }
+        let state = unsafe { &mut *(user_info as *mut TapState) };
+        if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+            if !state.tap.is_null() {
+                unsafe { CGEventTapEnable(state.tap, true) };
+            }
+            return event;
+        }
+        if event.is_null() {
+            return event;
+        }
+
+        let (ox, oy, lw, lh) = main_display_bounds();
+        let active = state.remote_active.load(Ordering::Relaxed);
+
+        if !active {
+            let is_move = matches!(
+                ev_type,
+                K_CG_EVENT_MOUSE_MOVED
+                    | K_CG_EVENT_LEFT_MOUSE_DRAGGED
+                    | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+                    | K_CG_EVENT_OTHER_MOUSE_DRAGGED
+            );
+            if is_move {
+                let pt = unsafe { CGEventGetLocation(event) };
+                let at_edge = match state.placement.as_str() {
+                    "left" => pt.x <= ox + 1.5,
+                    "top" => pt.y <= oy + 1.5,
+                    "bottom" => pt.y >= oy + lh - 2.0,
+                    _ => pt.x >= ox + lw - 2.0,
+                };
+                if state.dwell.on_edge_hit(at_edge, "remote", state.edge_debounce_ms) {
+                    state.enter_remote(pt, ox, oy, lw, lh);
+                    return std::ptr::null_mut();
+                }
+            }
+            return event;
+        }
+
+        // Remote active mode: check panic hotkey (Ctrl+Alt+Shift+Esc) first
+        if ev_type == K_CG_EVENT_KEY_DOWN {
+            let kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+            let flags = unsafe { CGEventGetFlags(event) };
+            let mods = cg_flags_to_modifiers(flags);
+            if kc == 53 && (mods & 0b0111) == 0b0111 {
+                state.send_dg(KvmDatagram {
+                    kind: 0xFF,
+                    dx: 0,
+                    dy: 0,
+                    wheel: 0,
+                    keycode: 0,
+                    modifiers: 0,
+                });
+                state.exit_remote_to_local(ox, oy, lw, lh);
+                return std::ptr::null_mut();
+            }
+        }
+
+        match ev_type {
+            K_CG_EVENT_MOUSE_MOVED
+            | K_CG_EVENT_LEFT_MOUSE_DRAGGED
+            | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+            | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
+                let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) }
+                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) }
+                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                if dx == 0 && dy == 0 {
+                    return std::ptr::null_mut();
+                }
+                let next_x = state.remote_x + dx as f64;
+                let next_y = state.remote_y + dy as f64;
+                let back_to_local = match state.placement.as_str() {
+                    "left" => next_x > state.remote_w,
+                    "top" => next_y > state.remote_h,
+                    "bottom" => next_y < 0.0,
+                    _ => next_x < 0.0,
+                };
+                if back_to_local {
+                    state.exit_remote_to_local(ox, oy, lw, lh);
+                    return event;
+                }
+                state.remote_x = next_x.clamp(0.0, (state.remote_w - 1.0).max(0.0));
+                state.remote_y = next_y.clamp(0.0, (state.remote_h - 1.0).max(0.0));
+                state.send_dg(KvmDatagram {
+                    kind: 1,
+                    dx,
+                    dy,
+                    wheel: 0,
+                    keycode: 0,
+                    modifiers: 0,
+                });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_LEFT_MOUSE_DOWN => {
+                state.send_dg(KvmDatagram { kind: 4, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 1 });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_LEFT_MOUSE_UP => {
+                state.send_dg(KvmDatagram { kind: 4, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 2 });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_RIGHT_MOUSE_DOWN => {
+                state.send_dg(KvmDatagram { kind: 5, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 1 });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_RIGHT_MOUSE_UP => {
+                state.send_dg(KvmDatagram { kind: 5, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 2 });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_OTHER_MOUSE_DOWN => {
+                state.send_dg(KvmDatagram { kind: 6, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 1 });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_OTHER_MOUSE_UP => {
+                state.send_dg(KvmDatagram { kind: 6, dx: 0, dy: 0, wheel: 0, keycode: 0, modifiers: 2 });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_SCROLL_WHEEL => {
+                let mut wy = unsafe {
+                    CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1)
+                };
+                if wy == 0 {
+                    wy = unsafe {
+                        CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS1)
+                    } * 16;
+                }
+                let wx = unsafe {
+                    CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2)
+                };
+                if wy != 0 || wx != 0 {
+                    state.send_dg(KvmDatagram {
+                        kind: 2,
+                        dx: wx.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                        dy: 0,
+                        wheel: wy.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                        keycode: 0,
+                        modifiers: 0,
+                    });
+                }
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_KEY_DOWN => {
+                let kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+                let mods = cg_flags_to_modifiers(unsafe { CGEventGetFlags(event) });
+                state.send_dg(KvmDatagram {
+                    kind: 7,
+                    dx: 0,
+                    dy: 0,
+                    wheel: 0,
+                    keycode: kc,
+                    modifiers: mods,
+                });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_KEY_UP => {
+                let kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+                let mods = cg_flags_to_modifiers(unsafe { CGEventGetFlags(event) });
+                state.send_dg(KvmDatagram {
+                    kind: 8,
+                    dx: 0,
+                    dy: 0,
+                    wheel: 0,
+                    keycode: kc,
+                    modifiers: mods,
+                });
+                std::ptr::null_mut()
+            }
+            K_CG_EVENT_FLAGS_CHANGED => std::ptr::null_mut(),
+            _ => event,
+        }
+    }
+
+    pub fn run_controller_tap(
+        cfg: KvmControllerConfig,
+        running: Arc<AtomicBool>,
+        remote_active: Arc<AtomicBool>,
+        permission_denied: Arc<AtomicBool>,
+        tx_packets: Arc<AtomicU64>,
+    ) {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            return;
+        };
+        let _ = socket.set_nonblocking(true);
+
+        let mut state = Box::new(TapState {
+            tap: std::ptr::null_mut(),
+            socket,
+            target_addr: cfg.target_udp_addr,
+            placement: cfg.placement,
+            edge_debounce_ms: cfg.edge_debounce_ms,
+            remote_w: (cfg.remote_width.max(320)) as f64,
+            remote_h: (cfg.remote_height.max(240)) as f64,
+            remote_x: 0.0,
+            remote_y: 0.0,
+            lock_pt: CGPoint { x: 0.0, y: 0.0 },
+            dwell: EdgeDwellTracker::default(),
+            remote_active: remote_active.clone(),
+            tx_packets,
+        });
+
+        let mask: u64 = (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+            | (1 << K_CG_EVENT_LEFT_MOUSE_UP)
+            | (1 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
+            | (1 << K_CG_EVENT_RIGHT_MOUSE_UP)
+            | (1 << K_CG_EVENT_MOUSE_MOVED)
+            | (1 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+            | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+            | (1 << K_CG_EVENT_KEY_DOWN)
+            | (1 << K_CG_EVENT_KEY_UP)
+            | (1 << K_CG_EVENT_FLAGS_CHANGED)
+            | (1 << K_CG_EVENT_SCROLL_WHEEL)
+            | (1 << K_CG_EVENT_OTHER_MOUSE_DOWN)
+            | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
+            | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
+
+        let state_ptr = (&mut *state) as *mut TapState as *mut c_void;
+        unsafe {
+            let tap = CGEventTapCreate(
+                K_CG_HID_EVENT_TAP,
+                K_CG_HEAD_INSERT_EVENT_TAP,
+                K_CG_EVENT_TAP_OPTION_DEFAULT,
+                mask,
+                tap_callback,
+                state_ptr,
+            );
+            if tap.is_null() {
+                permission_denied.store(true, Ordering::SeqCst);
+                return;
+            }
+            state.tap = tap;
+            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+            if source.is_null() {
+                CFMachPortInvalidate(tap);
+                CFRelease(tap);
+                return;
+            }
+            let rl = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(rl, source, kCFRunLoopDefaultMode);
+            CGEventTapEnable(tap, true);
+
+            while running.load(Ordering::Relaxed) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+            }
+
+            if remote_active.swap(false, Ordering::SeqCst) {
+                CGAssociateMouseAndMouseCursorPosition(true);
+                CGDisplayShowCursor(CGMainDisplayID());
+            }
+            CGEventTapEnable(tap, false);
+            CFRunLoopRemoveSource(rl, source, kCFRunLoopDefaultMode);
+            CFMachPortInvalidate(tap);
+            CFRelease(source);
+            CFRelease(tap);
         }
     }
 }
@@ -927,5 +1629,53 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sink.total_applied.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn os_input_sink_tracks_drag_button_state_and_edge_warp() {
+        let sink = OsInputSink::new(false);
+        assert!(!sink.left_down.load(Ordering::Relaxed));
+
+        sink.apply(KvmDatagram {
+            kind: 4,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 1,
+        })
+        .unwrap();
+        assert!(sink.left_down.load(Ordering::Relaxed));
+
+        // Edge warp (kind 9)
+        sink.apply(KvmDatagram {
+            kind: 9,
+            dx: 5000,
+            dy: 5000,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(sink.total_applied.load(Ordering::Relaxed), 2);
+
+        // Panic release clears held mouse button state
+        sink.apply(KvmDatagram {
+            kind: 0xFF,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            keycode: 0,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert!(!sink.left_down.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn primary_display_logical_bounds_returns_positive_dimensions() {
+        let (_, _, w, h) = primary_display_logical_bounds();
+        assert!(w >= 320.0);
+        assert!(h >= 240.0);
     }
 }
