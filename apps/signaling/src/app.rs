@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State, WebSocketUpgrade};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 use whoosh_core::{
     format_speed_label, generate_room_id, is_valid_room_id, now_millis, resolve_non_colliding_path,
-    TransferRecord, WhooshCoreNode,
+    LanStreamStartOutcome, TransferRecord, WhooshCoreNode,
 };
 use whoosh_hwlink::{
     close_adb_forward_tunnel, close_adb_reverse_tunnel, list_usbmuxd_usb_devices,
@@ -427,6 +427,7 @@ impl AppState {
             "accessibility_granted": check_accessibility_permission(),
             "controller_engine_state": controller_engine_state,
             "eligible_peers": self.core.list_cached_kvm_peers(),
+            "trusted_peers": self.core.list_kvm_trusted_peers(),
             "session": session,
             "pending_incoming": pending_incoming,
             "tx_packets": self.kvm_tx_packets.load(Ordering::Relaxed),
@@ -504,6 +505,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/ipc/kvm.session.request", post(kvm_session_request_handler))
         .route("/ipc/kvm.session.respond", post(kvm_session_respond_handler))
         .route("/ipc/kvm.session.stop", post(kvm_session_stop_handler))
+        .route("/ipc/kvm.trust.update", post(kvm_trust_update_handler))
         .route("/ipc/kvm.send_input", post(kvm_send_input_handler))
         .route("/ipc/kvm.open_accessibility", post(kvm_open_accessibility_handler))
         .route("/kvm/ws", get(kvm_ws_handler))
@@ -537,6 +539,13 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/ipc/transfer.offer",
             post(transfer_offer_handler).layer(DefaultBodyLimit::disable()),
         )
+        .route("/ipc/transfer.stream.start", post(transfer_stream_start_handler))
+        .route(
+            "/ipc/transfer.stream.chunk",
+            post(transfer_stream_chunk_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/ipc/transfer.stream.finish", post(transfer_stream_finish_handler))
+        .route("/ipc/transfer.stream.abort", post(transfer_stream_abort_handler))
         .route("/ipc/transfer.answer", post(transfer_answer_handler))
         .route(
             "/ipc/webrtc.save_received",
@@ -1656,7 +1665,12 @@ async fn kvm_session_request_handler(State(state): State<Arc<AppState>>, bytes: 
         )
         .await
     {
-        Ok(session) => Json(ApiResponse::ok(json!({ "session": session }))).into_response(),
+        Ok(session) => {
+            if session.status == "active" {
+                state.sync_kvm_controller_engine().await;
+            }
+            Json(ApiResponse::ok(json!({ "session": session }))).into_response()
+        }
         Err((code, msg)) => api_error(code, msg),
     }
 }
@@ -1669,6 +1683,10 @@ async fn kvm_session_respond_handler(State(state): State<Arc<AppState>>, bytes: 
         .unwrap_or("");
     let accepted = body
         .get("accepted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let trust_peer = body
+        .get("trust_peer")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let reason = body
@@ -1687,13 +1705,44 @@ async fn kvm_session_respond_handler(State(state): State<Arc<AppState>>, bytes: 
         .respond_kvm_arrange_offer(session_id, accepted, reason)
         .await
     {
-        Ok(session) => Json(ApiResponse::ok(json!({
-            "accepted": accepted,
-            "session": session
-        })))
-        .into_response(),
+        Ok(session) => {
+            if accepted && trust_peer {
+                if let Some(ref sess) = session {
+                    state.core.set_kvm_peer_trusted(&sess.peer_id, true);
+                }
+            }
+            Json(ApiResponse::ok(json!({
+                "accepted": accepted,
+                "trusted_peers": state.core.list_kvm_trusted_peers(),
+                "session": session
+            })))
+            .into_response()
+        }
         Err((code, msg)) => api_error(code, msg),
     }
+}
+
+async fn kvm_trust_update_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let peer_id = body
+        .get("peer_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if peer_id.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少 peer_id 参数");
+    }
+    let trusted = body
+        .get("trusted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let trusted_peers = state.core.set_kvm_peer_trusted(peer_id, trusted);
+    Json(ApiResponse::ok(json!({
+        "peer_id": peer_id,
+        "trusted": trusted,
+        "trusted_peers": trusted_peers
+    })))
+    .into_response()
 }
 
 async fn kvm_session_stop_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -2572,23 +2621,26 @@ async fn transfer_offer_handler(State(state): State<Arc<AppState>>, bytes: Bytes
         .get("bytes_base64")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let batch_files: Vec<(String, Vec<u8>)> = body
-        .get("files")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let fname = item.get("file_name").and_then(|v| v.as_str())?.to_string();
-                    let raw = item
-                        .get("bytes_base64")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| STANDARD.decode(s).ok())
-                        .unwrap_or_default();
-                    Some((fname, raw))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut batch_files: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Some(arr) = body.get("files").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(fname) = item.get("file_name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let b64 = item
+                .get("bytes_base64")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if b64.is_empty() {
+                batch_files.push((fname.to_string(), Vec::new()));
+            } else {
+                let Ok(raw) = STANDARD.decode(b64) else {
+                    return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "base64 数据无效");
+                };
+                batch_files.push((fname.to_string(), raw));
+            }
+        }
+    }
 
     // Smoke test or missing target returns gracefully without fabricating transfer history
     if target_peer.is_empty()
@@ -2655,7 +2707,10 @@ async fn transfer_offer_handler(State(state): State<Arc<AppState>>, bytes: Bytes
             .await
     } else {
         let raw = if !b64_bytes.is_empty() {
-            STANDARD.decode(b64_bytes).unwrap_or_default()
+            let Ok(decoded) = STANDARD.decode(b64_bytes) else {
+                return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "base64 数据无效");
+            };
+            decoded
         } else {
             Vec::new()
         };
@@ -2683,6 +2738,135 @@ async fn transfer_offer_handler(State(state): State<Arc<AppState>>, bytes: Bytes
         ),
         Err(err) => api_error(err, "P2P 直传发送失败"),
     }
+}
+
+async fn transfer_stream_start_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_optional_json(&bytes);
+    let target_peer = body
+        .get("target_peer_id")
+        .or_else(|| body.get("target_peer"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let chat_attachment = body
+        .get("chat_attachment")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let files_meta: Vec<(String, u64)> = body
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let fname = item.get("file_name").and_then(|v| v.as_str())?.to_string();
+                    let sz = item.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Some((fname, sz))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if target_peer.is_empty() || files_meta.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少传输目标或文件信息");
+    }
+
+    match state
+        .core
+        .start_lan_stream_offer(target_peer, files_meta, chat_attachment)
+        .await
+    {
+        Ok(LanStreamStartOutcome::Accepted {
+            offer_id,
+            resume_offsets,
+        }) => Json(ApiResponse::ok(json!({
+            "accepted": true,
+            "offer_id": offer_id,
+            "resume_offsets": resume_offsets,
+        })))
+        .into_response(),
+        Ok(LanStreamStartOutcome::Rejected(transfers)) => Json(ApiResponse::ok(json!({
+            "accepted": false,
+            "transfers": transfers,
+        })))
+        .into_response(),
+        Err(WhooshErrorCode::Sec409EncryptionMismatch) => api_error(
+            WhooshErrorCode::Sec409EncryptionMismatch,
+            "文件加密状态不一致：发送方与接收方需同时开启（或同时关闭）文件发送加密，请检查双方设置",
+        ),
+        Err(WhooshErrorCode::Hw404DeviceNotFound) => api_error(
+            WhooshErrorCode::Hw404DeviceNotFound,
+            format!("目标设备 {target_peer} 当前不在线或未接入同一局域网"),
+        ),
+        Err(err) => api_error(err, "发起流式传输请求失败"),
+    }
+}
+
+async fn transfer_stream_chunk_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let offer_id = headers
+        .get("x-offer-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let item_id = headers
+        .get("x-item-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    if offer_id.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少 x-offer-id 请求头");
+    }
+    match state
+        .core
+        .write_lan_stream_chunk(offer_id, item_id, &bytes)
+        .await
+    {
+        Ok(total_sent) => Json(ApiResponse::ok(json!({
+            "offer_id": offer_id,
+            "total_sent": total_sent,
+        })))
+        .into_response(),
+        Err(err) => api_error(err, "分片写入传输流失败"),
+    }
+}
+
+async fn transfer_stream_finish_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_optional_json(&bytes);
+    let offer_id = body.get("offer_id").and_then(|v| v.as_str()).unwrap_or("");
+    if offer_id.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少 offer_id");
+    }
+    match state.core.finish_lan_stream_offer(offer_id).await {
+        Ok(transfers) => {
+            let first = transfers.first().cloned();
+            Json(ApiResponse::ok(json!({
+                "transfers": transfers,
+                "transfer": first,
+            })))
+            .into_response()
+        }
+        Err(err) => api_error(err, "完成流式文件传输失败"),
+    }
+}
+
+async fn transfer_stream_abort_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_optional_json(&bytes);
+    let offer_id = body.get("offer_id").and_then(|v| v.as_str()).unwrap_or("");
+    if !offer_id.is_empty() {
+        state.core.abort_lan_stream_offer(offer_id);
+    }
+    Json(ApiResponse::ok(json!({ "aborted": true }))).into_response()
 }
 
 async fn transfer_answer_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {

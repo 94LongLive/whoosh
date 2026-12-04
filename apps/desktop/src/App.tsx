@@ -51,6 +51,7 @@ interface KvmPeerProbe {
   latency_ms: number | null;
   reachable: boolean;
   probed_at_ms: number;
+  kvm_trusted?: boolean;
 }
 
 interface KvmSessionOffer {
@@ -421,6 +422,8 @@ export default function App() {
   const [kvmClipboardSync, setKvmClipboardSync] = useState(true);
   const [kvmSession, setKvmSession] = useState<KvmActiveSession | null>(null);
   const [kvmPendingIncoming, setKvmPendingIncoming] = useState<KvmSessionOffer | null>(null);
+  const [kvmTrustedPeers, setKvmTrustedPeers] = useState<string[]>([]);
+  const [kvmTrustControllerChecked, setKvmTrustControllerChecked] = useState(false);
   const [kvmTxPackets, setKvmTxPackets] = useState(0);
   const [kvmRxPackets, setKvmRxPackets] = useState(0);
   const [kvmPointerLocked, setKvmPointerLocked] = useState(false);
@@ -468,6 +471,7 @@ export default function App() {
   const [stagedFiles, setStagedFiles] = useState<StagedFile[]>([]);
   const [sendMode, setSendMode] = useState<'lan' | 'webrtc'>('lan');
   const [sendingBusy, setSendingBusy] = useState(false);
+  const [sendProgressText, setSendProgressText] = useState('');
   const [pendingRtcOffer, setPendingRtcOffer] = useState<PendingRtcOffer | null>(null);
   const [activeReceive, setActiveReceive] = useState<ActiveReceiveState | null>(null);
 
@@ -645,8 +649,17 @@ export default function App() {
         if (Array.isArray(d.eligible_peers)) {
           setKvmEligiblePeers(d.eligible_peers as KvmPeerProbe[]);
         }
+        if (Array.isArray(d.trusted_peers)) {
+          setKvmTrustedPeers(d.trusted_peers as string[]);
+        }
         setKvmSession((d.session as KvmActiveSession) || null);
-        setKvmPendingIncoming((d.pending_incoming as KvmSessionOffer) || null);
+        const nextPending = (d.pending_incoming as KvmSessionOffer) || null;
+        setKvmPendingIncoming((prev) => {
+          if (prev?.session_id !== nextPending?.session_id) {
+            setKvmTrustControllerChecked(false);
+          }
+          return nextPending;
+        });
         if (typeof d.controller_engine_state === 'string') {
           setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'running_mouse_only' | 'remote_active' | 'permission_denied');
         }
@@ -955,8 +968,17 @@ export default function App() {
         if (Array.isArray(d.eligible_peers)) {
           setKvmEligiblePeers(d.eligible_peers as KvmPeerProbe[]);
         }
+        if (Array.isArray(d.trusted_peers)) {
+          setKvmTrustedPeers(d.trusted_peers as string[]);
+        }
         setKvmSession((d.session as KvmActiveSession) || null);
-        setKvmPendingIncoming((d.pending_incoming as KvmSessionOffer) || null);
+        const nextPending = (d.pending_incoming as KvmSessionOffer) || null;
+        setKvmPendingIncoming((prev) => {
+          if (prev?.session_id !== nextPending?.session_id) {
+            setKvmTrustControllerChecked(false);
+          }
+          return nextPending;
+        });
         if (typeof d.controller_engine_state === 'string') {
           setKvmEngineState(d.controller_engine_state as 'idle' | 'running' | 'running_mouse_only' | 'remote_active' | 'permission_denied');
         }
@@ -1050,8 +1072,13 @@ export default function App() {
         }),
       }).then((r) => r.json());
       if (res.success && res.data?.session) {
-        setKvmSession(res.data.session as KvmActiveSession);
-        showToast(`已向 ${targetPeer.remark?.trim() || targetPeer.display_name} 发送跨屏编排请求，等待确认`, 'info');
+        const sess = res.data.session as KvmActiveSession;
+        setKvmSession(sess);
+        if (sess.status === 'active') {
+          showToast('对方已信任本机，跨屏已自动连接并启动', 'success');
+        } else {
+          showToast(`已向 ${targetPeer.remark?.trim() || targetPeer.display_name} 发送跨屏编排请求，等待确认`, 'info');
+        }
       } else {
         showToast(res.message || '发起跨屏请求失败', 'error');
       }
@@ -1063,6 +1090,7 @@ export default function App() {
   const respondKvmIncoming = async (accepted: boolean) => {
     if (!kvmPendingIncoming) return;
     const offer = kvmPendingIncoming;
+    const trustPeer = accepted && kvmTrustControllerChecked;
     try {
       const res = await fetch(`${API_BASE}/ipc/kvm.session.respond`, {
         method: 'POST',
@@ -1070,16 +1098,26 @@ export default function App() {
         body: JSON.stringify({
           session_id: offer.session_id,
           accepted,
+          trust_peer: trustPeer,
           reason: accepted ? undefined : '对方拒绝了跨屏编排请求',
         }),
       }).then((r) => r.json());
       setKvmPendingIncoming(null);
+      setKvmTrustControllerChecked(false);
       if (res.success) {
+        if (Array.isArray(res.data?.trusted_peers)) {
+          setKvmTrustedPeers(res.data.trusted_peers as string[]);
+        }
         if (accepted && res.data?.session) {
           setKvmSession(res.data.session as KvmActiveSession);
           setKvmServiceEnabled(true);
           setTab('kvm');
-          showToast(`已接受来自 ${offer.controller_name} 的跨屏编排，跨屏已启动`, 'success');
+          showToast(
+            trustPeer
+              ? `已接受并永久信任 ${offer.controller_name}，下次跨屏免确认`
+              : `已接受来自 ${offer.controller_name} 的跨屏编排，跨屏已启动`,
+            'success',
+          );
         } else {
           showToast('已拒绝跨屏编排请求', 'info');
         }
@@ -1089,6 +1127,23 @@ export default function App() {
       }
     } catch {
       showToast('响应跨屏请求失败', 'error');
+    }
+  };
+
+  const setKvmPeerTrusted = async (peerId: string, trusted: boolean) => {
+    try {
+      const res = await fetch(`${API_BASE}/ipc/kvm.trust.update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ peer_id: peerId, trusted }),
+      }).then((r) => r.json());
+      if (res.success && Array.isArray(res.data?.trusted_peers)) {
+        setKvmTrustedPeers(res.data.trusted_peers as string[]);
+        showToast(trusted ? '已将该设备设为跨屏免确认信任设备' : '已取消该设备的跨屏免确认信任', 'info');
+        void loadAll();
+      }
+    } catch {
+      showToast('更新跨屏信任状态失败', 'error');
     }
   };
 
@@ -1778,46 +1833,147 @@ export default function App() {
       return;
     }
 
-    setSendingBusy(true);
-    try {
-      const encodedFiles = await Promise.all(
-        stagedFiles.map(async ({ file }) => {
-          const ab = await file.arrayBuffer();
-          return {
-            file_name: file.name,
-            bytes_base64: uint8ToBase64(new Uint8Array(ab)),
-          };
-        }),
-      );
-      const res = await fetch(`${API_BASE}/ipc/transfer.offer`, {
+    const streamFilesOverLan = async (
+      peerId: string,
+      files: File[],
+      chatAttachment: boolean,
+    ): Promise<{ accepted: boolean; transfers: { status?: string }[]; rejectedReason?: string }> => {
+      const startRes = await fetch(`${API_BASE}/ipc/transfer.stream.start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          target_peer_id: recipientObj.peer_id,
-          files: encodedFiles,
+          target_peer_id: peerId,
+          chat_attachment: chatAttachment,
+          files: files.map((f) => ({
+            file_name: f.name,
+            size_bytes: f.size,
+          })),
         }),
       }).then((r) => r.json());
-      if (res.success) {
-        const txList = Array.isArray(res.data?.transfers)
-          ? (res.data.transfers as { status?: string }[])
+
+      if (!startRes.success) {
+        return {
+          accepted: false,
+          transfers: [],
+          rejectedReason: startRes.message || '发起传输失败',
+        };
+      }
+      if (!startRes.data?.accepted) {
+        const txList = Array.isArray(startRes.data?.transfers)
+          ? (startRes.data.transfers as { status?: string }[])
           : [];
-        const allRejected =
-          txList.length > 0 &&
-          txList.every((t) => String(t.status || '').toLowerCase() === 'rejected');
-        if (allRejected) {
-          showToast('对端已取消接收', 'error');
-        } else {
-          showToast(`已发送 ${encodedFiles.length} 项文件至 ${recipientObj.display_name}`, 'success');
+        return { accepted: false, transfers: txList };
+      }
+
+      const offerId = String(startRes.data.offer_id || '');
+      const resumeMap = new Map<number, number>();
+      if (Array.isArray(startRes.data?.resume_offsets)) {
+        for (const pair of startRes.data.resume_offsets as [number, number][]) {
+          if (Array.isArray(pair) && pair.length >= 2) {
+            resumeMap.set(Number(pair[0]), Number(pair[1]));
+          }
         }
+      }
+
+      const SLICE_SIZE = 4 * 1024 * 1024;
+      const totalAllBytes = files.reduce((sum, f) => sum + f.size, 0);
+      let sentSoFar = 0;
+
+      try {
+        for (let idx = 0; idx < files.length; idx++) {
+          const file = files[idx];
+          const itemId = idx + 1;
+          let offset = Math.min(resumeMap.get(itemId) || 0, file.size);
+          sentSoFar += offset;
+
+          if (file.size === 0 && offset === 0) {
+            const emptyRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
+              method: 'POST',
+              headers: {
+                'x-offer-id': offerId,
+                'x-item-id': String(itemId),
+              },
+              body: new ArrayBuffer(0),
+            }).then((r) => r.json());
+            if (!emptyRes.success) {
+              throw new Error(emptyRes.message || '发送分片失败');
+            }
+            continue;
+          }
+
+          while (offset < file.size) {
+            const end = Math.min(offset + SLICE_SIZE, file.size);
+            const ab = await file.slice(offset, end).arrayBuffer();
+            const chunkRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
+              method: 'POST',
+              headers: {
+                'x-offer-id': offerId,
+                'x-item-id': String(itemId),
+              },
+              body: ab,
+            }).then((r) => r.json());
+            if (!chunkRes.success) {
+              throw new Error(chunkRes.message || '发送分片失败');
+            }
+            sentSoFar += ab.byteLength;
+            offset = end;
+            const pct = totalAllBytes > 0 ? Math.min(100, Math.round((sentSoFar * 100) / totalAllBytes)) : 100;
+            setSendProgressText(`发送中 ${pct}% (${formatBytes(sentSoFar)} / ${formatBytes(totalAllBytes)})`);
+          }
+        }
+
+        const finishRes = await fetch(`${API_BASE}/ipc/transfer.stream.finish`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ offer_id: offerId }),
+        }).then((r) => r.json());
+        if (!finishRes.success) {
+          throw new Error(finishRes.message || '完成传输确认失败');
+        }
+        const txList = Array.isArray(finishRes.data?.transfers)
+          ? (finishRes.data.transfers as { status?: string }[])
+          : [];
+        return { accepted: true, transfers: txList };
+      } catch (err) {
+        await fetch(`${API_BASE}/ipc/transfer.stream.abort`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ offer_id: offerId }),
+        }).catch(() => {});
+        throw err;
+      }
+    };
+
+    setSendingBusy(true);
+    setSendProgressText('正在等待对方确认接收…');
+    try {
+      const outcome = await streamFilesOverLan(
+        recipientObj.peer_id,
+        stagedFiles.map((s) => s.file),
+        false,
+      );
+      if (outcome.rejectedReason) {
+        showToast(outcome.rejectedReason, 'error');
+        await loadAll();
+        return;
+      }
+      if (!outcome.accepted) {
+        showToast('对端已取消接收', 'error');
         setStagedFiles([]);
         setTab('home');
         await loadAll();
-      } else {
-        showToast(res.message || '发送失败', 'error');
-        await loadAll();
+        return;
       }
+      showToast(`已发送 ${stagedFiles.length} 项文件至 ${recipientObj.display_name}`, 'success');
+      setStagedFiles([]);
+      setTab('home');
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送失败', 'error');
+      await loadAll();
     } finally {
       setSendingBusy(false);
+      setSendProgressText('');
     }
   };
 
@@ -2456,9 +2612,32 @@ export default function App() {
                 </>
               )}
             </div>
-            <p style={{ margin: '0 0 14px', fontSize: 12, color: 'var(--muted)' }}>
+            <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--muted)' }}>
               接受后对方可实时操控本机鼠标与键盘；可随时按 <code>Ctrl+Alt+Shift+Esc</code> 或点击断开立即终止。
             </p>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                marginBottom: 14,
+                padding: '8px 12px',
+                borderRadius: 12,
+                background: 'rgba(15, 23, 42, 0.04)',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+                userSelect: 'none',
+              }}
+            >
+              <input
+                type="checkbox"
+                data-testid="desk-kvm-trust-checkbox"
+                checked={kvmTrustControllerChecked}
+                onChange={(e) => setKvmTrustControllerChecked(e.target.checked)}
+              />
+              <span>信任该设备，下次发起跨屏连接时自动接受（无需再次确认审核）</span>
+            </label>
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
               <button
                 type="button"
@@ -2957,7 +3136,7 @@ export default function App() {
               disabled={stagedFiles.length === 0 || sendingBusy}
               onClick={() => void confirmSendStaged()}
             >
-              {sendingBusy ? '正在发送中…' : `确认发送 (${stagedFiles.length})`}
+              {sendingBusy ? (sendProgressText || '正在发送中…') : `确认发送 (${stagedFiles.length})`}
             </button>
           </div>
         </div>
@@ -3241,6 +3420,22 @@ export default function App() {
                   {kvmSession.latency_ms != null && (
                     <span className="kvm-latency-badge medium">{kvmSession.latency_ms} ms</span>
                   )}
+                  {kvmTrustedPeers.includes(kvmSession.peer_id) && (
+                    <>
+                      <span className="kvm-latency-badge fast" data-testid="desk-kvm-trusted-badge">
+                        已信任免确认
+                      </span>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        data-testid="desk-kvm-revoke-trust-btn"
+                        style={{ padding: '4px 10px', fontSize: 11 }}
+                        onClick={() => void setKvmPeerTrusted(kvmSession.peer_id, false)}
+                      >
+                        取消免确认
+                      </button>
+                    </>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -3460,6 +3655,7 @@ export default function App() {
                             }}
                           >
                             {peer.kvm_service_enabled ? '跨屏就绪' : '对方未开启跨屏服务'}
+                            {(peer.kvm_trusted || kvmTrustedPeers.includes(peer.peer_id)) ? ' · 已信任免确认' : ''}
                           </span>
                           {isSelected && (
                             <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--accent)' }}>已选择</span>
@@ -3832,6 +4028,65 @@ export default function App() {
 
               const sendChatFileAttachment = async (file: File) => {
                 try {
+                  if (file.size > 8 * 1024 * 1024) {
+                    const directPeer =
+                      peers.find((p) => activeConv.members.some((m) => m.peer_id === p.peer_id)) ||
+                      null;
+                    const peerId = directPeer?.peer_id || activeConv.members[0]?.peer_id || '';
+                    if (activeConv.chat_type === 'direct' && peerId) {
+                      const startRes = await fetch(`${API_BASE}/ipc/transfer.stream.start`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          target_peer_id: peerId,
+                          chat_attachment: true,
+                          files: [{ file_name: file.name, size_bytes: file.size }],
+                        }),
+                      }).then((r) => r.json());
+                      if (!startRes.success || !startRes.data?.accepted) {
+                        showToast(startRes.message || '对端未接受或当前不可用', 'error');
+                        return;
+                      }
+                      const offerId = String(startRes.data.offer_id || '');
+                      const SLICE_SIZE = 4 * 1024 * 1024;
+                      try {
+                        let offset = 0;
+                        while (offset < file.size) {
+                          const end = Math.min(offset + SLICE_SIZE, file.size);
+                          const ab = await file.slice(offset, end).arrayBuffer();
+                          const chunkRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
+                            method: 'POST',
+                            headers: { 'x-offer-id': offerId, 'x-item-id': '1' },
+                            body: ab,
+                          }).then((r) => r.json());
+                          if (!chunkRes.success) {
+                            throw new Error(chunkRes.message || '大文件分片上传失败');
+                          }
+                          offset = end;
+                        }
+                        const finRes = await fetch(`${API_BASE}/ipc/transfer.stream.finish`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ offer_id: offerId }),
+                        }).then((r) => r.json());
+                        if (!finRes.success) {
+                          throw new Error(finRes.message || '大文件传输完成失败');
+                        }
+                        showToast(`已流式发送大文件：${file.name}`, 'success');
+                        await loadAll();
+                        return;
+                      } catch (err) {
+                        await fetch(`${API_BASE}/ipc/transfer.stream.abort`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ offer_id: offerId }),
+                        }).catch(() => {});
+                        throw err;
+                      }
+                    }
+                    showToast('群聊附件单次上限 8 MB，大文件请使用设备直传发送', 'error');
+                    return;
+                  }
                   const bytes = new Uint8Array(await file.arrayBuffer());
                   const base64 = uint8ToBase64(bytes);
                   const res = await fetch(`${API_BASE}/ipc/chat.send_file`, {

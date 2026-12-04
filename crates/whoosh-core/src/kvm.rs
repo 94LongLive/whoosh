@@ -29,6 +29,8 @@ pub struct KvmPeerProbe {
     pub latency_ms: Option<u32>,
     pub reachable: bool,
     pub probed_at_ms: i64,
+    #[serde(default)]
+    pub kvm_trusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +112,34 @@ async fn send_tcp_json_line(
 }
 
 impl WhooshCoreNode {
+    pub fn list_kvm_trusted_peers(&self) -> Vec<String> {
+        self.store
+            .get_kv_json::<Vec<String>>("kvm_trusted_peers")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn is_kvm_peer_trusted(&self, peer_id: &str) -> bool {
+        !peer_id.is_empty() && self.list_kvm_trusted_peers().iter().any(|p| p == peer_id)
+    }
+
+    pub fn set_kvm_peer_trusted(&self, peer_id: &str, trusted: bool) -> Vec<String> {
+        let mut list = self.list_kvm_trusted_peers();
+        if trusted {
+            if !peer_id.is_empty() && !list.iter().any(|p| p == peer_id) {
+                list.push(peer_id.to_string());
+            }
+        } else {
+            list.retain(|p| p != peer_id);
+        }
+        let _ = self.store.put_kv_json("kvm_trusted_peers", &list);
+        if let Some(mut cached) = self.kvm_peer_probes.get_mut(peer_id) {
+            cached.kvm_trusted = trusted;
+        }
+        list
+    }
+
     fn local_display_label(&self) -> String {
         self.store
             .get_prefs()
@@ -200,6 +230,7 @@ impl WhooshCoreNode {
                                     latency_ms: Some(rtt),
                                     reachable: true,
                                     probed_at_ms: now_millis(),
+                                    kvm_trusted: node.is_kvm_peer_trusted(&peer.peer_id),
                                 }
                             }
                             Err(_) => KvmPeerProbe {
@@ -223,6 +254,7 @@ impl WhooshCoreNode {
                                 latency_ms: None,
                                 reachable: false,
                                 probed_at_ms: now_millis(),
+                                kvm_trusted: node.is_kvm_peer_trusted(&peer.peer_id),
                             },
                         }
                     }
@@ -241,6 +273,7 @@ impl WhooshCoreNode {
                         latency_ms: None,
                         reachable: false,
                         probed_at_ms: now_millis(),
+                        kvm_trusted: node.is_kvm_peer_trusted(&peer.peer_id),
                     },
                 };
                 node.kvm_peer_probes
@@ -270,8 +303,10 @@ impl WhooshCoreNode {
                     p.remark = peer.remark.clone();
                     p.ip_addr = peer.ip_addr.clone();
                     p.tcp_port = peer.tcp_port;
+                    p.kvm_trusted = self.is_kvm_peer_trusted(&peer.peer_id);
                     p
                 } else {
+                    let trusted = self.is_kvm_peer_trusted(&peer.peer_id);
                     KvmPeerProbe {
                         peer_id: peer.peer_id,
                         display_name: peer.display_name,
@@ -287,6 +322,7 @@ impl WhooshCoreNode {
                         latency_ms: None,
                         reachable: false,
                         probed_at_ms: 0,
+                        kvm_trusted: trusted,
                     }
                 }
             })
@@ -379,11 +415,25 @@ impl WhooshCoreNode {
             return Err((WhooshErrorCode::Kvm403PermissionRequired, msg));
         }
 
+        let auto_accepted = reply
+            .get("accepted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || reply.get("status").and_then(|v| v.as_str()) == Some("auto_accepted");
+        let controlled_udp_port = reply
+            .get("controlled_udp_port")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u16;
+
         let probe_info = self.kvm_peer_probes.get(&peer.peer_id).map(|v| v.clone());
         let session = KvmActiveSession {
             session_id,
             role: "controller".into(),
-            status: "pending_outgoing".into(),
+            status: if auto_accepted {
+                "active".into()
+            } else {
+                "pending_outgoing".into()
+            },
             peer_id: peer.peer_id.clone(),
             peer_name: if peer.remark.trim().is_empty() {
                 peer.display_name.clone()
@@ -392,7 +442,11 @@ impl WhooshCoreNode {
             },
             peer_ip: peer.ip_addr.clone(),
             peer_tcp_port: peer.tcp_port,
-            peer_udp_port: probe_info.as_ref().map(|p| p.kvm_udp_port).unwrap_or(0),
+            peer_udp_port: if controlled_udp_port > 0 {
+                controlled_udp_port
+            } else {
+                probe_info.as_ref().map(|p| p.kvm_udp_port).unwrap_or(0)
+            },
             placement,
             screens,
             clipboard_sync,
@@ -604,6 +658,44 @@ impl WhooshCoreNode {
                 };
                 if !remote_ip.is_empty() {
                     offer.controller_ip = remote_ip;
+                }
+                if self.is_kvm_peer_trusted(&offer.controller_peer_id) {
+                    let controlled_udp_port = self.kvm_udp_port.load(Ordering::Relaxed);
+                    self.kvm_active_gate.store(true, Ordering::SeqCst);
+                    let controller_name = offer.controller_name.clone();
+                    let session = KvmActiveSession {
+                        session_id: offer.session_id,
+                        role: "controlled".into(),
+                        status: "active".into(),
+                        peer_id: offer.controller_peer_id,
+                        peer_name: controller_name.clone(),
+                        peer_ip: offer.controller_ip,
+                        peer_tcp_port: offer.controller_tcp_port,
+                        peer_udp_port: offer.controller_udp_port,
+                        placement: offer.placement,
+                        screens: offer.screens,
+                        clipboard_sync: offer.clipboard_sync,
+                        edge_debounce_ms: offer.edge_debounce_ms,
+                        latency_ms: None,
+                        started_at_ms: now_millis(),
+                        last_error: None,
+                    };
+                    if let Ok(mut guard) = self.kvm_session.lock() {
+                        *guard = Some(session);
+                    }
+                    self.kvm_last_local_cb_change
+                        .store(local_clipboard_change_count(), Ordering::SeqCst);
+                    self.kvm_last_remote_cb_change.store(-1, Ordering::SeqCst);
+                    self.push_system_alert(format!(
+                        "已自动接受已信任设备 {} 的跨屏连接",
+                        controller_name
+                    ));
+                    return serde_json::json!({
+                        "ok": true,
+                        "status": "auto_accepted",
+                        "accepted": true,
+                        "controlled_udp_port": controlled_udp_port,
+                    });
                 }
                 if let Ok(mut guard) = self.kvm_pending_incoming.lock() {
                     *guard = Some(offer);

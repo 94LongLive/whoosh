@@ -184,6 +184,7 @@ pub struct WhooshCoreNode {
     pub pending_offers: Arc<DashMap<String, PendingTofuEntry>>,
     pub outgoing_pairs: Arc<DashMap<String, OutgoingPairView>>,
     pub active_transfer: Arc<DashMap<String, TransferRecord>>,
+    pub active_send_streams: Arc<DashMap<String, Arc<tokio::sync::Mutex<ActiveLanSendStream>>>>,
     pub usb_tx_channels: Arc<DashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>,
     pub require_accept_for_trusted: AtomicBool,
     pub tcp_port: u16,
@@ -210,6 +211,69 @@ pub struct WhooshCoreNode {
     pub mdns_state: Mutex<Option<(mdns_sd::ServiceDaemon, Option<String>)>>,
 }
 
+pub struct LanStreamSendItemState {
+    pub item_id: u32,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub offset: u64,
+    pub hasher: blake3::Hasher,
+}
+
+pub struct ActiveLanSendStream {
+    pub offer_id: String,
+    pub target_peer_id: String,
+    pub target_peer_name: String,
+    pub files: Vec<LanStreamSendItemState>,
+    pub aead_key: Option<[u8; 32]>,
+    pub reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    pub write_half: tokio::net::tcp::OwnedWriteHalf,
+    pub started: Instant,
+    pub total_bytes: u64,
+    pub total_sent: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum LanStreamStartOutcome {
+    Accepted {
+        offer_id: String,
+        resume_offsets: Vec<(u32, u64)>,
+    },
+    Rejected(Vec<TransferRecord>),
+}
+
+fn temp_zip_directory_for_drag(dir: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    #[cfg(target_os = "macos")]
+    {
+        let dir_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("folder");
+        let work_dir = std::env::temp_dir().join(format!("whoosh_drag_{}", Uuid::new_v4().simple()));
+        if std::fs::create_dir_all(&work_dir).is_err() {
+            return None;
+        }
+        let zip_path = work_dir.join(format!("{dir_name}.zip"));
+        let status = std::process::Command::new("/usr/bin/ditto")
+            .args([
+                "-c",
+                "-k",
+                "--sequesterRsrc",
+                "--keepParent",
+                &dir.to_string_lossy(),
+                &zip_path.to_string_lossy(),
+            ])
+            .status();
+        if status.map(|s| s.success()).unwrap_or(false) && zip_path.is_file() {
+            return Some((zip_path, work_dir));
+        }
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = dir;
+    None
+}
+
 impl WhooshCoreNode {
     pub async fn start(
         store: Arc<WhooshStore>,
@@ -230,6 +294,7 @@ impl WhooshCoreNode {
             pending_offers: Arc::new(DashMap::new()),
             outgoing_pairs: Arc::new(DashMap::new()),
             active_transfer: Arc::new(DashMap::new()),
+            active_send_streams: Arc::new(DashMap::new()),
             usb_tx_channels: Arc::new(DashMap::new()),
             require_accept_for_trusted: AtomicBool::new(false),
             tcp_port,
@@ -1552,7 +1617,7 @@ impl WhooshCoreNode {
         Ok(())
     }
 
-    /// Stream a real local file to a target peer over TCP in 256 KB frames with BLAKE3 digest.
+    /// Stream a real local file to a target peer over TCP in 256 KB frames with streaming BLAKE3 digest.
     pub async fn send_file_to_addr(
         &self,
         target_addr: SocketAddr,
@@ -1560,16 +1625,18 @@ impl WhooshCoreNode {
         target_peer_name: &str,
         file_path: &Path,
     ) -> Result<TransferRecord, WhooshErrorCode> {
-        let data = tokio::fs::read(file_path)
-            .await
-            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
-        let file_name = file_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("transfer.bin")
-            .to_string();
-        self.send_bytes_to_addr(target_addr, target_peer_id, target_peer_name, &file_name, &data)
-            .await
+        let mut list = self
+            .send_file_paths_with_flags(
+                target_addr,
+                target_peer_id,
+                target_peer_name,
+                format!("tx_{}", Uuid::new_v4().simple()),
+                vec![file_path.to_path_buf()],
+                false,
+                false,
+            )
+            .await?;
+        list.pop().ok_or(WhooshErrorCode::Dsk500IoFailure)
     }
 
     pub async fn send_bytes_to_addr(
@@ -1657,21 +1724,19 @@ impl WhooshCoreNode {
         peer_id: &str,
         file_paths: Vec<std::path::PathBuf>,
     ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut send_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut cleanup_dirs: Vec<std::path::PathBuf> = Vec::new();
         for p in file_paths {
-            if !p.is_file() {
-                continue;
-            }
-            if let Ok(bytes) = tokio::fs::read(&p).await {
-                let name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file.bin")
-                    .to_string();
-                files.push((name, bytes));
+            if p.is_file() {
+                send_paths.push(p);
+            } else if p.is_dir() {
+                if let Some((zip_path, temp_dir)) = temp_zip_directory_for_drag(&p) {
+                    send_paths.push(zip_path);
+                    cleanup_dirs.push(temp_dir);
+                }
             }
         }
-        if files.is_empty() {
+        if send_paths.is_empty() {
             return Ok(Vec::new());
         }
         let (target_addr, peer_name) = self
@@ -1697,16 +1762,640 @@ impl WhooshCoreNode {
             })
             .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
 
-        self.send_batch_bytes_with_offer_id_flags(
-            target_addr,
-            peer_id,
-            &peer_name,
-            format!("kvmdrag_{}", Uuid::new_v4().simple()),
-            files,
-            false,
-            true,
-        )
-        .await
+        let res = self
+            .send_file_paths_with_flags(
+                target_addr,
+                peer_id,
+                &peer_name,
+                format!("kvmdrag_{}", Uuid::new_v4().simple()),
+                send_paths,
+                false,
+                true,
+            )
+            .await;
+        for d in cleanup_dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        res
+    }
+
+    pub async fn send_file_paths_with_flags(
+        &self,
+        target_addr: SocketAddr,
+        target_peer_id: &str,
+        target_peer_name: &str,
+        offer_id: String,
+        file_paths: Vec<std::path::PathBuf>,
+        chat_attachment: bool,
+        kvm_drag_drop: bool,
+    ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        if file_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let identity = self.store.get_identity()?;
+        let prefs = self.store.get_prefs()?;
+
+        struct FileMetaEntry {
+            path: std::path::PathBuf,
+            item_id: u32,
+            file_name: String,
+            size_bytes: u64,
+        }
+        let mut entries = Vec::with_capacity(file_paths.len());
+        let mut items = Vec::with_capacity(file_paths.len());
+        let mut total_bytes: u64 = 0;
+        for (idx, path) in file_paths.into_iter().enumerate() {
+            let meta = tokio::fs::metadata(&path)
+                .await
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            let size_bytes = meta.len();
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("transfer.bin")
+                .to_string();
+            let item_id = (idx + 1) as u32;
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            items.push(TransferOfferFileItem {
+                item_id,
+                file_name: file_name.clone(),
+                size_bytes,
+                blake3_hex: None,
+            });
+            entries.push(FileMetaEntry {
+                path,
+                item_id,
+                file_name,
+                size_bytes,
+            });
+        }
+
+        let offer = TransferOfferHeader {
+            offer_id: offer_id.clone(),
+            sender_peer_id: identity.peer_id,
+            sender_name: prefs.device_name,
+            sender_fingerprint: identity.fingerprint.clone(),
+            session_nonce: Uuid::new_v4().simple().to_string(),
+            files: items,
+            cipher_suite: Some(if prefs.encrypt_file_transfer {
+                CIPHER_CHACHA20_POLY1305.into()
+            } else {
+                CIPHER_NONE.into()
+            }),
+            sender_tcp_port: self.tcp_port,
+            sender_device_type: Some("desktop".into()),
+            chat_attachment,
+            kvm_drag_drop,
+        };
+
+        let stream = match TcpStream::connect(target_addr).await {
+            Ok(s) => s,
+            Err(_) => {
+                self.set_peer_error(target_peer_id, "连接异常");
+                return Err(WhooshErrorCode::Trn408IceTimeout);
+            }
+        };
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        let mut offer_line = serde_json::to_vec(&offer).map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        offer_line.push(b'\n');
+        write_half
+            .write_all(&offer_line)
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        write_half
+            .flush()
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+
+        let mut dec_line = String::new();
+        tokio::time::timeout(Duration::from_secs(65), reader.read_line(&mut dec_line))
+            .await
+            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?
+            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        let decision: TransferDecisionPacket =
+            serde_json::from_str(&dec_line).map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        if !decision.accepted {
+            if let Some(reason) = decision.reason.as_deref() {
+                if reason.starts_with("encryption_mismatch") {
+                    self.set_peer_error(target_peer_id, "加密设置不一致");
+                    self.push_system_alert(if reason == "encryption_mismatch_sender_on_receiver_off" {
+                        format!(
+                            "发送失败：本机已开启「文件发送加密」，但接收方（{}）未开启加密，请双方统一设置",
+                            target_peer_name
+                        )
+                    } else {
+                        format!(
+                            "发送失败：本机未开启「文件发送加密」，但接收方（{}）要求加密传输，请在设置中开启加密",
+                            target_peer_name
+                        )
+                    });
+                    return Err(WhooshErrorCode::Sec409EncryptionMismatch);
+                }
+            }
+            let mut rejected = Vec::new();
+            let multi = entries.len() > 1;
+            for (idx, ent) in entries.iter().enumerate() {
+                let rej = TransferRecord {
+                    transfer_id: if multi {
+                        format!("{offer_id}_{}", idx + 1)
+                    } else {
+                        offer_id.clone()
+                    },
+                    peer_id: target_peer_id.to_string(),
+                    peer_name: target_peer_name.to_string(),
+                    direction: "send".into(),
+                    file_name: ent.file_name.clone(),
+                    file_size_bytes: ent.size_bytes,
+                    status: TransferStatus::Rejected,
+                    progress_pct: 0,
+                    speed_mbps: 0.0,
+                    speed_label: "0.0 MB/s".into(),
+                    saved_path: None,
+                    blake3_hex: None,
+                    created_at_ms: now_millis(),
+                    received_bytes: 0,
+                };
+                self.store.add_transfer(&rej)?;
+                rejected.push(rej);
+            }
+            return Ok(rejected);
+        }
+
+        let aead_key = if decision.cipher_suite.as_deref() == Some(CIPHER_CHACHA20_POLY1305) {
+            decision
+                .receiver_fingerprint
+                .as_ref()
+                .map(|rx_fp| {
+                    derive_transfer_aead_key(&offer.session_nonce, &identity.fingerprint, rx_fp)
+                })
+        } else {
+            None
+        };
+        let resume_map: HashMap<u32, u64> = decision.resume_offsets.into_iter().collect();
+
+        let started = Instant::now();
+        let mut total_sent: u64 = 0;
+        let mut digests = Vec::with_capacity(entries.len());
+        let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+        for ent in &entries {
+            let mut file = tokio::fs::File::open(&ent.path)
+                .await
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            let start_offset = resume_map
+                .get(&ent.item_id)
+                .copied()
+                .unwrap_or(0)
+                .min(ent.size_bytes);
+            if start_offset > 0 {
+                file.seek(SeekFrom::Start(start_offset))
+                    .await
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            }
+            let mut offset = start_offset;
+            let mut hasher = blake3::Hasher::new();
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .await
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = &buf[..n];
+                hasher.update(chunk);
+                let hdr = FileChunkHeader {
+                    reserved: [0, 0, 0, 1],
+                    item_id: ent.item_id,
+                    offset,
+                };
+                let frame = if let Some(ref key) = aead_key {
+                    let sealed = seal_chunk_payload(key, ent.item_id, offset, chunk)
+                        .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                    hdr.encode_frame(&sealed)
+                } else {
+                    hdr.encode_frame(chunk)
+                };
+                let len_prefix = (frame.len() as u32).to_be_bytes();
+                write_half
+                    .write_all(&len_prefix)
+                    .await
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                write_half
+                    .write_all(&frame)
+                    .await
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                offset += n as u64;
+                total_sent += n as u64;
+
+                let secs = started.elapsed().as_secs_f64().max(0.001);
+                let mbps = (total_sent as f64 / (1024.0 * 1024.0)) / secs;
+                let pct = if total_bytes > 0 {
+                    ((total_sent * 100) / total_bytes).min(100) as u8
+                } else {
+                    100
+                };
+                self.active_transfer.insert(
+                    offer_id.clone(),
+                    TransferRecord {
+                        transfer_id: offer_id.clone(),
+                        peer_id: target_peer_id.to_string(),
+                        peer_name: target_peer_name.to_string(),
+                        direction: "send".into(),
+                        file_name: ent.file_name.clone(),
+                        file_size_bytes: total_bytes,
+                        status: TransferStatus::Transferring,
+                        progress_pct: pct,
+                        speed_mbps: mbps,
+                        speed_label: format_speed_label(mbps),
+                        saved_path: None,
+                        blake3_hex: None,
+                        created_at_ms: now_millis(),
+                        received_bytes: total_sent,
+                    },
+                );
+            }
+            digests.push(hasher.finalize().to_hex().to_string());
+        }
+
+        write_half
+            .write_all(&0u32.to_be_bytes())
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        write_half
+            .flush()
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+
+        let mut ack_line = String::new();
+        let _ = reader.read_line(&mut ack_line).await;
+        let complete = serde_json::from_str::<TransferCompletePacket>(&ack_line).ok();
+        self.active_transfer.remove(&offer_id);
+
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (total_sent as f64 / (1024.0 * 1024.0)) / elapsed;
+        self.update_peak_speed(speed_mbps);
+
+        let verified = complete.as_ref().map(|c| c.verified).unwrap_or(true);
+        if verified {
+            self.clear_peer_error(target_peer_id);
+        }
+        let multi = entries.len() > 1;
+        let mut out = Vec::with_capacity(entries.len());
+        for (idx, (ent, digest_hex)) in entries.iter().zip(digests.iter()).enumerate() {
+            let rec = TransferRecord {
+                transfer_id: if multi {
+                    format!("{offer_id}_{}", idx + 1)
+                } else {
+                    offer_id.clone()
+                },
+                peer_id: target_peer_id.to_string(),
+                peer_name: target_peer_name.to_string(),
+                direction: "send".into(),
+                file_name: ent.file_name.clone(),
+                file_size_bytes: ent.size_bytes,
+                status: if verified {
+                    TransferStatus::Completed
+                } else {
+                    TransferStatus::Failed
+                },
+                progress_pct: 100,
+                speed_mbps,
+                speed_label: format_speed_label(speed_mbps),
+                saved_path: None,
+                blake3_hex: Some(digest_hex.clone()),
+                created_at_ms: now_millis(),
+                received_bytes: ent.size_bytes,
+            };
+            self.store.add_transfer(&rec)?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub async fn start_lan_stream_offer(
+        &self,
+        target_peer_id: &str,
+        files_meta: Vec<(String, u64)>,
+        chat_attachment: bool,
+    ) -> Result<LanStreamStartOutcome, WhooshErrorCode> {
+        if files_meta.is_empty() {
+            return Err(WhooshErrorCode::Sig400InvalidRoomFormat);
+        }
+        let peer = self
+            .list_online_peers()
+            .into_iter()
+            .find(|p| p.peer_id == target_peer_id || p.display_name == target_peer_id)
+            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+        let target_addr: SocketAddr = format!("{}:{}", peer.ip_addr, peer.tcp_port)
+            .parse()
+            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+
+        let identity = self.store.get_identity()?;
+        let prefs = self.store.get_prefs()?;
+        let offer_id = format!("tx_{}", Uuid::new_v4().simple());
+
+        let mut items = Vec::with_capacity(files_meta.len());
+        let mut state_items = Vec::with_capacity(files_meta.len());
+        let mut total_bytes: u64 = 0;
+        for (idx, (fname, size_bytes)) in files_meta.into_iter().enumerate() {
+            let item_id = (idx + 1) as u32;
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            items.push(TransferOfferFileItem {
+                item_id,
+                file_name: fname.clone(),
+                size_bytes,
+                blake3_hex: None,
+            });
+            state_items.push(LanStreamSendItemState {
+                item_id,
+                file_name: fname,
+                size_bytes,
+                offset: 0,
+                hasher: blake3::Hasher::new(),
+            });
+        }
+
+        let offer = TransferOfferHeader {
+            offer_id: offer_id.clone(),
+            sender_peer_id: identity.peer_id,
+            sender_name: prefs.device_name,
+            sender_fingerprint: identity.fingerprint.clone(),
+            session_nonce: Uuid::new_v4().simple().to_string(),
+            files: items,
+            cipher_suite: Some(if prefs.encrypt_file_transfer {
+                CIPHER_CHACHA20_POLY1305.into()
+            } else {
+                CIPHER_NONE.into()
+            }),
+            sender_tcp_port: self.tcp_port,
+            sender_device_type: Some("desktop".into()),
+            chat_attachment,
+            kvm_drag_drop: false,
+        };
+
+        let stream = match TcpStream::connect(target_addr).await {
+            Ok(s) => s,
+            Err(_) => {
+                self.set_peer_error(&peer.peer_id, "连接异常");
+                return Err(WhooshErrorCode::Trn408IceTimeout);
+            }
+        };
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        let mut offer_line = serde_json::to_vec(&offer).map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        offer_line.push(b'\n');
+        write_half
+            .write_all(&offer_line)
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        write_half
+            .flush()
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+
+        let mut dec_line = String::new();
+        tokio::time::timeout(Duration::from_secs(65), reader.read_line(&mut dec_line))
+            .await
+            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?
+            .map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        let decision: TransferDecisionPacket =
+            serde_json::from_str(&dec_line).map_err(|_| WhooshErrorCode::Trn408IceTimeout)?;
+        if !decision.accepted {
+            if let Some(reason) = decision.reason.as_deref() {
+                if reason.starts_with("encryption_mismatch") {
+                    self.set_peer_error(&peer.peer_id, "加密设置不一致");
+                    self.push_system_alert(if reason == "encryption_mismatch_sender_on_receiver_off" {
+                        format!(
+                            "发送失败：本机已开启「文件发送加密」，但接收方（{}）未开启加密，请双方统一设置",
+                            peer.display_name
+                        )
+                    } else {
+                        format!(
+                            "发送失败：本机未开启「文件发送加密」，但接收方（{}）要求加密传输，请在设置中开启加密",
+                            peer.display_name
+                        )
+                    });
+                    return Err(WhooshErrorCode::Sec409EncryptionMismatch);
+                }
+            }
+            let mut rejected = Vec::new();
+            let multi = state_items.len() > 1;
+            for (idx, it) in state_items.iter().enumerate() {
+                let rej = TransferRecord {
+                    transfer_id: if multi {
+                        format!("{offer_id}_{}", idx + 1)
+                    } else {
+                        offer_id.clone()
+                    },
+                    peer_id: peer.peer_id.clone(),
+                    peer_name: peer.display_name.clone(),
+                    direction: "send".into(),
+                    file_name: it.file_name.clone(),
+                    file_size_bytes: it.size_bytes,
+                    status: TransferStatus::Rejected,
+                    progress_pct: 0,
+                    speed_mbps: 0.0,
+                    speed_label: "0.0 MB/s".into(),
+                    saved_path: None,
+                    blake3_hex: None,
+                    created_at_ms: now_millis(),
+                    received_bytes: 0,
+                };
+                self.store.add_transfer(&rej)?;
+                rejected.push(rej);
+            }
+            return Ok(LanStreamStartOutcome::Rejected(rejected));
+        }
+
+        let aead_key = if decision.cipher_suite.as_deref() == Some(CIPHER_CHACHA20_POLY1305) {
+            decision
+                .receiver_fingerprint
+                .as_ref()
+                .map(|rx_fp| {
+                    derive_transfer_aead_key(&offer.session_nonce, &identity.fingerprint, rx_fp)
+                })
+        } else {
+            None
+        };
+        let resume_offsets = decision.resume_offsets.clone();
+        for (rid, roff) in &resume_offsets {
+            if let Some(it) = state_items.iter_mut().find(|x| x.item_id == *rid) {
+                it.offset = (*roff).min(it.size_bytes);
+            }
+        }
+
+        let stream_state = Arc::new(tokio::sync::Mutex::new(ActiveLanSendStream {
+            offer_id: offer_id.clone(),
+            target_peer_id: peer.peer_id,
+            target_peer_name: peer.display_name,
+            files: state_items,
+            aead_key,
+            reader,
+            write_half,
+            started: Instant::now(),
+            total_bytes,
+            total_sent: 0,
+        }));
+        self.active_send_streams
+            .insert(offer_id.clone(), stream_state);
+        Ok(LanStreamStartOutcome::Accepted {
+            offer_id,
+            resume_offsets,
+        })
+    }
+
+    pub async fn write_lan_stream_chunk(
+        &self,
+        offer_id: &str,
+        item_id: u32,
+        chunk_bytes: &[u8],
+    ) -> Result<u64, WhooshErrorCode> {
+        let stream_arc = self
+            .active_send_streams
+            .get(offer_id)
+            .map(|e| e.value().clone())
+            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+        let mut st = stream_arc.lock().await;
+        let aead_key = st.aead_key;
+        let idx = st
+            .files
+            .iter()
+            .position(|f| f.item_id == item_id)
+            .ok_or(WhooshErrorCode::Sig400InvalidRoomFormat)?;
+        let file_name = st.files[idx].file_name.clone();
+        let peer_id = st.target_peer_id.clone();
+        let peer_name = st.target_peer_name.clone();
+        let total_bytes = st.total_bytes;
+
+        for sub in chunk_bytes.chunks(CHUNK_SIZE_BYTES) {
+            let offset = st.files[idx].offset;
+            st.files[idx].hasher.update(sub);
+            let hdr = FileChunkHeader {
+                reserved: [0, 0, 0, 1],
+                item_id,
+                offset,
+            };
+            let frame = if let Some(ref key) = aead_key {
+                let sealed = seal_chunk_payload(key, item_id, offset, sub)
+                    .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+                hdr.encode_frame(&sealed)
+            } else {
+                hdr.encode_frame(sub)
+            };
+            let len_prefix = (frame.len() as u32).to_be_bytes();
+            st.write_half
+                .write_all(&len_prefix)
+                .await
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            st.write_half
+                .write_all(&frame)
+                .await
+                .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+            st.files[idx].offset += sub.len() as u64;
+            st.total_sent += sub.len() as u64;
+        }
+
+        let secs = st.started.elapsed().as_secs_f64().max(0.001);
+        let total_sent = st.total_sent;
+        let mbps = (total_sent as f64 / (1024.0 * 1024.0)) / secs;
+        let pct = if total_bytes > 0 {
+            ((total_sent * 100) / total_bytes).min(100) as u8
+        } else {
+            100
+        };
+        self.active_transfer.insert(
+            offer_id.to_string(),
+            TransferRecord {
+                transfer_id: offer_id.to_string(),
+                peer_id,
+                peer_name,
+                direction: "send".into(),
+                file_name,
+                file_size_bytes: total_bytes,
+                status: TransferStatus::Transferring,
+                progress_pct: pct,
+                speed_mbps: mbps,
+                speed_label: format_speed_label(mbps),
+                saved_path: None,
+                blake3_hex: None,
+                created_at_ms: now_millis(),
+                received_bytes: total_sent,
+            },
+        );
+        Ok(total_sent)
+    }
+
+    pub async fn finish_lan_stream_offer(
+        &self,
+        offer_id: &str,
+    ) -> Result<Vec<TransferRecord>, WhooshErrorCode> {
+        let (_, stream_arc) = self
+            .active_send_streams
+            .remove(offer_id)
+            .ok_or(WhooshErrorCode::Hw404DeviceNotFound)?;
+        let mut st = stream_arc.lock().await;
+        st.write_half
+            .write_all(&0u32.to_be_bytes())
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+        st.write_half
+            .flush()
+            .await
+            .map_err(|_| WhooshErrorCode::Dsk500IoFailure)?;
+
+        let mut ack_line = String::new();
+        let _ = st.reader.read_line(&mut ack_line).await;
+        let complete = serde_json::from_str::<TransferCompletePacket>(&ack_line).ok();
+        self.active_transfer.remove(offer_id);
+
+        let elapsed = st.started.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (st.total_sent as f64 / (1024.0 * 1024.0)) / elapsed;
+        self.update_peak_speed(speed_mbps);
+
+        let verified = complete.as_ref().map(|c| c.verified).unwrap_or(true);
+        if verified {
+            self.clear_peer_error(&st.target_peer_id);
+        }
+        let multi = st.files.len() > 1;
+        let mut out = Vec::with_capacity(st.files.len());
+        for (idx, it) in st.files.iter().enumerate() {
+            let digest_hex = it.hasher.clone().finalize().to_hex().to_string();
+            let rec = TransferRecord {
+                transfer_id: if multi {
+                    format!("{offer_id}_{}", idx + 1)
+                } else {
+                    offer_id.to_string()
+                },
+                peer_id: st.target_peer_id.clone(),
+                peer_name: st.target_peer_name.clone(),
+                direction: "send".into(),
+                file_name: it.file_name.clone(),
+                file_size_bytes: it.size_bytes,
+                status: if verified {
+                    TransferStatus::Completed
+                } else {
+                    TransferStatus::Failed
+                },
+                progress_pct: 100,
+                speed_mbps,
+                speed_label: format_speed_label(speed_mbps),
+                saved_path: None,
+                blake3_hex: Some(digest_hex),
+                created_at_ms: now_millis(),
+                received_bytes: it.size_bytes,
+            };
+            self.store.add_transfer(&rec)?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub fn abort_lan_stream_offer(&self, offer_id: &str) {
+        self.active_send_streams.remove(offer_id);
+        self.active_transfer.remove(offer_id);
     }
 
     pub async fn send_batch_bytes_with_offer_id_ext(

@@ -1068,49 +1068,55 @@ pub mod pasteboard {
         }
     }
 
-    unsafe fn ax_find_finder_item_dir(el: *const c_void, depth: usize) -> Option<PathBuf> {
-        if el.is_null() || depth > 8 {
-            return None;
+    unsafe fn ax_find_finder_item_dirs(
+        el: *const c_void,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if el.is_null() || depth > 8 || out.len() >= 16 {
+            return;
         }
-        let fn_attr = ax_copy_attr(el, "AXFilename");
-        let has_fn = !fn_attr.is_null();
-        if !fn_attr.is_null() {
-            CFRelease(fn_attr);
-        }
-        if has_fn {
-            let url_attr = ax_copy_attr(el, "AXURL");
-            if !url_attr.is_null() {
-                let resolved = if CFGetTypeID(url_attr) == CFURLGetTypeID() {
-                    let s = CFURLGetString(url_attr) as *mut c_void;
-                    resolve_file_url_ns(s)
-                } else {
-                    resolve_file_url_ns(url_attr)
-                };
-                CFRelease(url_attr);
-                if let Some(p) = resolved {
-                    if let Some(parent) = p.parent() {
-                        if parent.is_dir() {
-                            return Some(parent.to_path_buf());
-                        }
+        let url_attr = ax_copy_attr(el, "AXURL");
+        if !url_attr.is_null() {
+            let resolved = if CFGetTypeID(url_attr) == CFURLGetTypeID() {
+                let s = CFURLGetString(url_attr) as *mut c_void;
+                resolve_file_url_ns(s)
+            } else {
+                resolve_file_url_ns(url_attr)
+            };
+            CFRelease(url_attr);
+            if let Some(p) = resolved {
+                if let Some(parent) = p.parent() {
+                    if parent.is_dir() && !out.iter().any(|existing| existing == parent) {
+                        out.push(parent.to_path_buf());
                     }
                 }
             }
         }
         let ch_arr = ax_copy_attr(el, "AXChildren");
         if ch_arr.is_null() {
-            return None;
+            return;
         }
         let count = msg_usize(ch_arr, sel(b"count\0"));
-        let mut hit = None;
         for i in 0..count.min(24) {
             let child = msg_idx(ch_arr, sel(b"objectAtIndex:\0"), i);
-            if let Some(dir) = ax_find_finder_item_dir(child as *const c_void, depth + 1) {
-                hit = Some(dir);
+            ax_find_finder_item_dirs(child as *const c_void, depth + 1, out);
+            if out.len() >= 16 {
                 break;
             }
         }
         CFRelease(ch_arr);
-        hit
+    }
+
+    fn known_title_directory(title: &str) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let candidate = match title.trim() {
+            "桌面" | "Desktop" => Some(home.join("Desktop")),
+            "下载" | "Downloads" => Some(home.join("Downloads")),
+            "文稿" | "Documents" => Some(home.join("Documents")),
+            _ => None,
+        }?;
+        candidate.is_dir().then_some(candidate)
     }
 
     unsafe fn resolve_finder_window_dir_ax(
@@ -1126,6 +1132,7 @@ pub mod pasteboard {
         if !wins_arr.is_null() {
             let count = msg_usize(wins_arr, sel(b"count\0"));
             let (tx, ty, tw, th) = target_rect;
+            let home_dir = std::env::var_os("HOME").map(PathBuf::from);
             for i in 0..count {
                 let win = msg_idx(wins_arr, sel(b"objectAtIndex:\0"), i);
                 if let Some((wx, wy, ww, wh)) = ax_window_rect(win as *const c_void) {
@@ -1134,7 +1141,32 @@ pub mod pasteboard {
                         && (ww - tw).abs() <= 6.0
                         && (wh - th).abs() <= 6.0
                     {
-                        out = ax_find_finder_item_dir(win as *const c_void, 0);
+                        let title_attr = ax_copy_attr(win as *const c_void, "AXTitle");
+                        let title = nsstring_to_string(title_attr).unwrap_or_default();
+                        if !title_attr.is_null() {
+                            CFRelease(title_attr);
+                        }
+                        let mut candidates = Vec::new();
+                        ax_find_finder_item_dirs(win as *const c_void, 0, &mut candidates);
+                        if !title.is_empty() {
+                            if let Some(exact) = candidates.iter().find(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|n| n == title)
+                                    .unwrap_or(false)
+                            }) {
+                                out = Some(exact.clone());
+                                break;
+                            }
+                        }
+                        if let Some(non_home) = candidates.iter().find(|p| {
+                            home_dir.as_ref().map(|h| *p != h).unwrap_or(true)
+                        }) {
+                            out = Some(non_home.clone());
+                            break;
+                        }
+                        out = known_title_directory(&title)
+                            .or_else(|| candidates.into_iter().next());
                         break;
                     }
                 }
@@ -1143,6 +1175,43 @@ pub mod pasteboard {
         }
         CFRelease(app_el as *const c_void);
         out
+    }
+
+    fn is_paste_target_app(bundle_id: &str, owner: &str) -> bool {
+        matches!(
+            bundle_id,
+            "com.tencent.xinWeChat"
+                | "com.tencent.qq"
+                | "com.tinyspeck.slackmacgap"
+                | "com.electron.lark"
+                | "com.bytedance.feishu"
+                | "ru.keepcoder.Telegram"
+                | "com.hnc.Discord"
+                | "com.alibaba.DingTalkMac"
+                | "com.tencent.WeWorkMac"
+                | "com.apple.MobileSMS"
+                | "com.apple.mail"
+                | "com.apple.Notes"
+        ) || matches!(
+            owner,
+            "微信"
+                | "WeChat"
+                | "QQ"
+                | "飞书"
+                | "Feishu"
+                | "Lark"
+                | "Slack"
+                | "Telegram"
+                | "Discord"
+                | "钉钉"
+                | "企业微信"
+                | "信息"
+                | "Messages"
+                | "邮件"
+                | "Mail"
+                | "备忘录"
+                | "Notes"
+        )
     }
 
     fn probe_finder_insertion_dir_or_desktop(pt: (f64, f64)) -> PathBuf {
@@ -1298,8 +1367,10 @@ pub mod pasteboard {
                         } else {
                             MacDropTarget::Directory(probe_finder_insertion_dir_or_desktop(pt))
                         }
-                    } else {
+                    } else if is_paste_target_app(&bundle_id, &owner) {
                         MacDropTarget::ExternalAppPaste { pid }
+                    } else {
+                        MacDropTarget::Directory(desktop_dir())
                     }
                 }
             };
@@ -2174,15 +2245,39 @@ mod macos_hid {
         fn enter_remote(&mut self, local_pt: CGPoint, ox: f64, oy: f64, lw: f64, lh: f64, dragging_left: bool) {
             let y_ratio = ((local_pt.y - oy) / lh).clamp(0.0, 1.0);
             let x_ratio = ((local_pt.x - ox) / lw).clamp(0.0, 1.0);
-            let (rx, ry) = match self.placement.as_str() {
-                "left" => ((self.remote_w - 4.0).max(1.0), y_ratio * self.remote_h),
-                "top" => (x_ratio * self.remote_w, (self.remote_h - 4.0).max(1.0)),
-                "bottom" => (x_ratio * self.remote_w, 3.0),
-                _ => (3.0, y_ratio * self.remote_h),
-            };
-            let anchor = CGPoint {
-                x: ox + lw - 1.0,
-                y: oy + lh - 1.0,
+            let (rx, ry, anchor) = match self.placement.as_str() {
+                "left" => (
+                    (self.remote_w - 14.0).max(1.0),
+                    y_ratio * self.remote_h,
+                    CGPoint {
+                        x: ox + 4.0,
+                        y: local_pt.y.clamp(oy + 1.0, oy + lh - 2.0),
+                    },
+                ),
+                "top" => (
+                    x_ratio * self.remote_w,
+                    (self.remote_h - 14.0).max(1.0),
+                    CGPoint {
+                        x: local_pt.x.clamp(ox + 1.0, ox + lw - 2.0),
+                        y: oy + 4.0,
+                    },
+                ),
+                "bottom" => (
+                    x_ratio * self.remote_w,
+                    14.0,
+                    CGPoint {
+                        x: local_pt.x.clamp(ox + 1.0, ox + lw - 2.0),
+                        y: oy + lh - 5.0,
+                    },
+                ),
+                _ => (
+                    14.0,
+                    y_ratio * self.remote_h,
+                    CGPoint {
+                        x: ox + lw - 5.0,
+                        y: local_pt.y.clamp(oy + 1.0, oy + lh - 2.0),
+                    },
+                ),
             };
             self.remote_x = rx.clamp(0.0, (self.remote_w - 1.0).max(0.0));
             self.remote_y = ry.clamp(0.0, (self.remote_h - 1.0).max(0.0));
@@ -2396,24 +2491,28 @@ mod macos_hid {
                 if dx == 0 && dy == 0 {
                     return std::ptr::null_mut();
                 }
+                let in_entry_grace = state
+                    .entered_at
+                    .map(|t| t.elapsed() < std::time::Duration::from_millis(120))
+                    .unwrap_or(false);
+                if in_entry_grace && (dx.abs() > 250 || dy.abs() > 250) {
+                    return std::ptr::null_mut();
+                }
                 let next_x = state.remote_x + dx as f64;
                 let next_y = state.remote_y + dy as f64;
-                let back_to_local = match state.placement.as_str() {
-                    "left" => next_x > state.remote_w,
-                    "top" => next_y > state.remote_h,
-                    "bottom" => next_y < 0.0,
-                    _ => next_x < 0.0,
-                };
+                let back_to_local = !in_entry_grace
+                    && match state.placement.as_str() {
+                        "left" => next_x > state.remote_w,
+                        "top" => next_y > state.remote_h,
+                        "bottom" => next_y < 0.0,
+                        _ => next_x < 0.0,
+                    };
                 if back_to_local {
                     state.exit_remote_to_local(ox, oy, lw, lh);
                     return event;
                 }
                 state.remote_x = next_x.clamp(0.0, (state.remote_w - 1.0).max(0.0));
                 state.remote_y = next_y.clamp(0.0, (state.remote_h - 1.0).max(0.0));
-                unsafe {
-                    CGAssociateMouseAndMouseCursorPosition(false);
-                    CGWarpMouseCursorPosition(state.anchor_pt);
-                }
                 if state.dragging_file_handoff
                     && ev_type == K_CG_EVENT_MOUSE_MOVED
                     && state
@@ -2685,14 +2784,6 @@ mod macos_hid {
                         }
                     }
                 } else {
-                    if state
-                        .entered_at
-                        .map(|t| t.elapsed() < std::time::Duration::from_millis(400))
-                        .unwrap_or(false)
-                    {
-                        CGAssociateMouseAndMouseCursorPosition(false);
-                        CGWarpMouseCursorPosition(state.anchor_pt);
-                    }
                     if state.dragging_file_handoff
                         && state
                             .drag_handoff_started_at

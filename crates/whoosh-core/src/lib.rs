@@ -13,7 +13,8 @@ pub use identity::{default_inbox_dir, real_host_display_name, DeviceIdentity};
 pub use kvm::{is_kvm_eligible_device_type, KvmActiveSession, KvmPeerProbe, KvmSessionOffer};
 pub use lan_p2p::{
     beacon_from_mdns_properties, build_mdns_properties, derive_tofu_pin, format_speed_label,
-    LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView, WhooshCoreNode, MDNS_SERVICE_TYPE,
+    LanStreamStartOutcome, LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView,
+    WhooshCoreNode, MDNS_SERVICE_TYPE,
 };
 pub use store::{
     now_millis, resolve_non_colliding_path, sanitize_filename, DesktopPrefs, PeerDevice,
@@ -870,5 +871,155 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_src);
         let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
+
+    #[tokio::test]
+    async fn lan_stream_offer_delivers_exact_size_prompt_immediately_and_verifies_chunks() {
+        use std::sync::atomic::Ordering;
+
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_stream_rx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let mut prefs_b = s_b.get_prefs().unwrap();
+        prefs_b.save_dir = tmp_rx.to_string_lossy().to_string();
+        s_b.save_prefs(&prefs_b).unwrap();
+
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        node_b.require_accept_for_trusted.store(true, Ordering::Relaxed);
+        let id_b = s_b.get_identity().unwrap();
+
+        node_a.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Receiver B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        let total_size: u64 = 1024 * 1024 + 777;
+        let payload: Vec<u8> = (0..total_size as usize).map(|i| (i % 251) as u8).collect();
+        let expected_hash = blake3::hash(&payload).to_hex().to_string();
+
+        let a_clone = node_a.clone();
+        let b_peer_id = id_b.peer_id.clone();
+        let start_task = tokio::spawn(async move {
+            a_clone
+                .start_lan_stream_offer(&b_peer_id, vec![("big_stream.bin".into(), total_size)], false)
+                .await
+                .unwrap()
+        });
+
+        let mut offer_id = None;
+        for _ in 0..40 {
+            let pending = node_b.list_pending_offers();
+            if let Some(view) = pending.first() {
+                assert_eq!(view.total_bytes, total_size);
+                assert_eq!(view.files.len(), 1);
+                assert_eq!(view.files[0].size_bytes, total_size);
+                offer_id = Some(view.offer_id.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let oid = offer_id.expect("receiver should immediately prompt with exact declared file size");
+        assert!(node_b.respond_to_offer(&oid, true, false));
+
+        let stream_offer_id = match start_task.await.unwrap() {
+            LanStreamStartOutcome::Accepted { offer_id, .. } => offer_id,
+            LanStreamStartOutcome::Rejected(_) => panic!("expected accepted"),
+        };
+
+        for part in payload.chunks(300_000) {
+            node_a
+                .write_lan_stream_chunk(&stream_offer_id, 1, part)
+                .await
+                .unwrap();
+        }
+        let recs = node_a
+            .finish_lan_stream_offer(&stream_offer_id)
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].status, TransferStatus::Completed);
+        assert_eq!(recs[0].file_size_bytes, total_size);
+        assert_eq!(recs[0].blake3_hex.as_deref(), Some(expected_hash.as_str()));
+
+        let rx_hist = s_b.list_transfers().unwrap();
+        assert_eq!(rx_hist.len(), 1);
+        assert_eq!(rx_hist[0].file_size_bytes, total_size);
+        let written = std::fs::read(rx_hist[0].saved_path.as_ref().unwrap()).unwrap();
+        assert_eq!(written.len(), total_size as usize);
+        assert_eq!(blake3::hash(&written).to_hex().to_string(), expected_hash);
+
+        let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
+
+    #[tokio::test]
+    async fn kvm_trusted_peer_auto_accepts_arrange_without_manual_confirmation() {
+        use std::sync::atomic::Ordering;
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        let id_a = s_a.get_identity().unwrap();
+        let id_b = s_b.get_identity().unwrap();
+
+        node_a.record_beacon(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Controlled B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        node_a.kvm_service_enabled.store(true, Ordering::Relaxed);
+        node_a.kvm_udp_port.store(49301, Ordering::Relaxed);
+        node_b.kvm_service_enabled.store(true, Ordering::Relaxed);
+        node_b.kvm_udp_port.store(49302, Ordering::Relaxed);
+
+        // Trust controller A on controlled node B
+        node_b.set_kvm_peer_trusted(&id_a.peer_id, true);
+        assert!(node_b.is_kvm_peer_trusted(&id_a.peer_id));
+
+        let session_a = node_a
+            .send_kvm_arrange_offer(&id_b.peer_id, "right".into(), vec![], true, 80)
+            .await
+            .unwrap();
+        assert_eq!(session_a.status, "active");
+        assert_eq!(session_a.peer_udp_port, 49302);
+        assert!(node_b.kvm_pending_incoming.lock().unwrap().is_none());
+        let session_b = node_b.kvm_session.lock().unwrap().clone().unwrap();
+        assert_eq!(session_b.status, "active");
+        assert_eq!(session_b.role, "controlled");
+
+        // Stop session, revoke trust, verify next offer requires manual confirmation
+        let _ = node_a.stop_kvm_session(None).await;
+        node_b.set_kvm_peer_trusted(&id_a.peer_id, false);
+        assert!(!node_b.is_kvm_peer_trusted(&id_a.peer_id));
+
+        let session_a2 = node_a
+            .send_kvm_arrange_offer(&id_b.peer_id, "right".into(), vec![], true, 80)
+            .await
+            .unwrap();
+        assert_eq!(session_a2.status, "pending_outgoing");
+        assert!(node_b.kvm_pending_incoming.lock().unwrap().is_some());
     }
 }
