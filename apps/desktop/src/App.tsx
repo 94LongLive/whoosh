@@ -269,15 +269,18 @@ const SvgSettings = ({ size = 15 }: { size?: number }) => (
 
 interface TransferItem {
   transfer_id: string;
+  peer_id?: string;
   peer_name: string;
   direction: string;
   file_name: string;
   file_size_bytes?: number;
   received_bytes?: number;
+  speed_mbps?: number;
   speed_label: string;
   progress_pct: number;
   status: string;
   saved_path?: string;
+  created_at_ms?: number;
 }
 
 interface HwLink {
@@ -323,14 +326,37 @@ interface PendingRtcOffer {
 interface ActiveReceiveState {
   id: string;
   source: 'lan' | 'webrtc';
+  direction: 'send' | 'receive';
   peerName: string;
   fileSummary: string;
   progressPct: number;
   receivedBytes: number;
   totalBytes: number;
+  speedMbps?: number;
   speedLabel: string;
-  status: 'receiving' | 'completed' | 'failed';
+  startedAtMs: number;
+  completedAtMs?: number;
+  status: 'waiting_accept' | 'receiving' | 'sending' | 'completed' | 'failed';
   savedPath?: string;
+}
+
+interface DropTargetDevice {
+  key: string;
+  kind: 'lan' | 'webrtc';
+  peerId: string;
+  displayName: string;
+  subtitle: string;
+  deviceType: string;
+  trusted: boolean;
+}
+
+interface QrBundleMeta {
+  endpointCount: number;
+  hasLan: boolean;
+  hasPublic: boolean;
+  publicIpAutoFailed?: boolean;
+  manualPublicIp?: string;
+  publicSource?: string;
 }
 
 function isPeerTrusted(peer: Peer): boolean {
@@ -343,6 +369,112 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDurationSec(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return `${m}分${remS}秒`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return `${h}小时${remM}分${remS}秒`;
+}
+
+function computeTransferTiming(params: {
+  startedAtMs?: number;
+  completedAtMs?: number;
+  nowMs: number;
+  transferredBytes: number;
+  totalBytes: number;
+  speedMbps?: number;
+  status: string;
+}): { elapsedLabel: string; etaLabel: string } {
+  const start = params.startedAtMs && params.startedAtMs > 0 ? params.startedAtMs : params.nowMs;
+  const end =
+    params.status === 'completed' || params.status === 'failed'
+      ? params.completedAtMs || params.nowMs
+      : params.nowMs;
+  const elapsedSec = Math.max(0, (end - start) / 1000);
+  const elapsedLabel = `已耗时 ${formatDurationSec(elapsedSec)}`;
+  if (params.status === 'waiting_accept') {
+    return { elapsedLabel, etaLabel: '等待对方确认…' };
+  }
+  if (params.status === 'completed') {
+    return { elapsedLabel, etaLabel: '已完成' };
+  }
+  if (params.status === 'failed') {
+    return { elapsedLabel, etaLabel: '传输中断' };
+  }
+  const remaining = Math.max(0, params.totalBytes - params.transferredBytes);
+  if (params.totalBytes > 0 && remaining === 0) {
+    return { elapsedLabel, etaLabel: '校验落盘中…' };
+  }
+  let bps = (params.speedMbps || 0) * 1024 * 1024;
+  if (bps <= 1024 && elapsedSec >= 0.4 && params.transferredBytes > 0) {
+    bps = params.transferredBytes / elapsedSec;
+  }
+  if (bps <= 1024 || params.totalBytes <= 0) {
+    return { elapsedLabel, etaLabel: '预计剩余 计算中…' };
+  }
+  const etaSec = remaining / bps;
+  return { elapsedLabel, etaLabel: `预计剩余 ${formatDurationSec(etaSec)}` };
+}
+
+function stripIpBrackets(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function isValidIpv4(ip: string): boolean {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  return parts.every((p) => {
+    if (!/^\d{1,3}$/.test(p)) return false;
+    const n = Number(p);
+    return n >= 0 && n <= 255;
+  });
+}
+
+function isValidIpv4OrIpv6(raw: string): boolean {
+  const s = stripIpBrackets(raw);
+  if (!s) return false;
+  if (isValidIpv4(s)) {
+    return s !== '0.0.0.0';
+  }
+  if (!s.includes(':')) return false;
+  if (s === '::' || s.includes(':::')) return false;
+  const dblSplits = s.split('::');
+  if (dblSplits.length > 2) return false;
+  const validateGroup = (g: string, isLastInAll: boolean): number => {
+    if (!g) return 0;
+    const segs = g.split(':');
+    let count = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (!seg) return -1;
+      if (isLastInAll && i === segs.length - 1 && seg.includes('.')) {
+        if (!isValidIpv4(seg)) return -1;
+        count += 2;
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return -1;
+        count += 1;
+      }
+    }
+    return count;
+  };
+  if (dblSplits.length === 2) {
+    const left = validateGroup(dblSplits[0], false);
+    const right = validateGroup(dblSplits[1], true);
+    if (left < 0 || right < 0) return false;
+    return left + right < 8;
+  }
+  const total = validateGroup(s, true);
+  return total === 8;
 }
 
 function uint8ToBase64(bytes: Uint8Array): string {
@@ -435,15 +567,33 @@ export default function App() {
   const [pairingUrl, setPairingUrl] = useState('');
   const [activeRoomId, setActiveRoomId] = useState('');
   const [activeRoomKey, setActiveRoomKey] = useState('');
-  const [qrBundleMeta, setQrBundleMeta] = useState<{
-    endpointCount: number;
-    hasLan: boolean;
-    hasPublic: boolean;
-  } | null>(null);
+  const [qrBundleMeta, setQrBundleMeta] = useState<QrBundleMeta | null>(null);
   const [generatingQr, setGeneratingQr] = useState(false);
+  const [showManualPublicIpModal, setShowManualPublicIpModal] = useState(false);
+  const [manualPublicIpInput, setManualPublicIpInput] = useState('');
+  const [savingManualPublicIp, setSavingManualPublicIp] = useState(false);
   const [externalUrl, setExternalUrl] = useState('');
   const [rtcState, setRtcState] = useState<'idle' | 'connecting' | 'connected'>('idle');
   const [rtcStatusLabel, setRtcStatusLabel] = useState('未连接 WebRTC');
+  const [rtcPeer, setRtcPeer] = useState<{
+    peer_id: string;
+    display_name: string;
+    device_type: string;
+    fingerprint?: string;
+  } | null>(null);
+  const [selfIdentity, setSelfIdentity] = useState<{ peer_id: string; fingerprint: string } | null>(null);
+  const selfIdentityRef = useRef<{ peer_id: string; fingerprint: string } | null>(null);
+  selfIdentityRef.current = selfIdentity;
+  const deviceNameRef = useRef<string>('');
+  deviceNameRef.current = deviceName;
+  const [activeTransfers, setActiveTransfers] = useState<TransferItem[]>([]);
+  const [fileDragOverlay, setFileDragOverlay] = useState<{
+    active: boolean;
+    mode: 'native' | 'dom';
+    paths: string[];
+    fileNames: string[];
+    hoveredKey: string | null;
+  }>({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
   const [floatingToast, setFloatingToast] = useState<{
     message: string;
     kind: 'info' | 'success' | 'error';
@@ -553,6 +703,12 @@ export default function App() {
         fetch(`${API_BASE}/ipc/chat.state`).then((r) => r.json()).catch(() => ({ success: false })),
       ]);
       if (pRes.success) {
+        if (pRes.data.self_identity?.peer_id) {
+          setSelfIdentity({
+            peer_id: String(pRes.data.self_identity.peer_id),
+            fingerprint: String(pRes.data.self_identity.fingerprint || ''),
+          });
+        }
         const nextPeers: Peer[] = pRes.data.peers || [];
         setPeers(nextPeers);
         setTrustedPeers(pRes.data.trusted_peers || []);
@@ -595,32 +751,53 @@ export default function App() {
       if (hRes.success) {
         const list: TransferItem[] = hRes.data.transfers || hRes.data.items || [];
         setHistory(list);
-        const activeRx: TransferItem | null = hRes.data.active_receive || null;
+        const backendActive: TransferItem[] = Array.isArray(hRes.data.active_transfers)
+          ? (hRes.data.active_transfers as TransferItem[])
+          : hRes.data.active_receive
+            ? [hRes.data.active_receive as TransferItem]
+            : [];
+        setActiveTransfers(backendActive);
+        const focusedBackend: TransferItem | null =
+          (hRes.data.active_receive as TransferItem | null) ||
+          (hRes.data.active_send as TransferItem | null) ||
+          backendActive[0] ||
+          null;
         setActiveReceive((prev) => {
-          if (activeRx && activeRx.direction === 'receive') {
+          if (focusedBackend) {
+            const isSend = focusedBackend.direction === 'send';
+            const sameId = prev && prev.id === focusedBackend.transfer_id;
             return {
-              id: activeRx.transfer_id,
+              id: focusedBackend.transfer_id,
               source: 'lan',
-              peerName: activeRx.peer_name,
-              fileSummary: activeRx.file_name,
-              progressPct: activeRx.progress_pct,
-              receivedBytes: activeRx.received_bytes ?? 0,
-              totalBytes: activeRx.file_size_bytes ?? prev?.totalBytes ?? 0,
-              speedLabel: activeRx.speed_label,
-              status: 'receiving',
-              savedPath: prev?.savedPath,
+              direction: isSend ? 'send' : 'receive',
+              peerName: focusedBackend.peer_name,
+              fileSummary: focusedBackend.file_name,
+              progressPct: focusedBackend.progress_pct,
+              receivedBytes: focusedBackend.received_bytes ?? (sameId ? prev.receivedBytes : 0),
+              totalBytes: focusedBackend.file_size_bytes ?? (sameId ? prev.totalBytes : 0),
+              speedMbps: focusedBackend.speed_mbps ?? (sameId ? prev.speedMbps : undefined),
+              speedLabel: focusedBackend.speed_label,
+              startedAtMs:
+                (sameId && prev.startedAtMs) ||
+                (focusedBackend.created_at_ms && focusedBackend.created_at_ms > 0
+                  ? focusedBackend.created_at_ms
+                  : Date.now()),
+              status: isSend ? 'sending' : 'receiving',
+              savedPath: sameId ? prev.savedPath : undefined,
             };
           }
-          if (prev && prev.source === 'lan' && prev.status === 'receiving') {
+          if (prev && prev.source === 'lan' && (prev.status === 'receiving' || prev.status === 'sending')) {
             const doneRec =
               list.find((t) => t.transfer_id === prev.id || t.transfer_id.startsWith(`${prev.id}_`)) ||
-              (list[0]?.direction === 'receive' ? list[0] : undefined);
+              (list[0]?.direction === prev.direction ? list[0] : undefined);
             if (doneRec) {
               return {
                 ...prev,
                 progressPct: 100,
                 receivedBytes: prev.totalBytes || doneRec.file_size_bytes || prev.receivedBytes,
+                speedMbps: doneRec.speed_mbps ?? prev.speedMbps,
                 speedLabel: doneRec.speed_label,
+                completedAtMs: Date.now(),
                 status: doneRec.status === 'failed' ? 'failed' : 'completed',
                 savedPath: doneRec.saved_path,
               };
@@ -678,6 +855,7 @@ export default function App() {
     pcRef.current = null;
     pendingCandidatesRef.current = [];
     rxFileRef.current = null;
+    setRtcPeer(null);
     setRtcState('idle');
     setRtcStatusLabel('未连接 WebRTC');
   };
@@ -723,12 +901,18 @@ export default function App() {
     };
   }, []);
 
-  // Fast polling while a LAN file reception is actively streaming
+  // Fast polling while any LAN file send or reception is actively streaming
   useEffect(() => {
-    if (activeReceive?.source !== 'lan' || activeReceive.status !== 'receiving') return;
+    const isLanBusy =
+      activeTransfers.length > 0 ||
+      (activeReceive?.source === 'lan' &&
+        (activeReceive.status === 'receiving' ||
+          activeReceive.status === 'sending' ||
+          activeReceive.status === 'waiting_accept'));
+    if (!isLanBusy) return;
     const fast = window.setInterval(() => void loadAll(), 220);
     return () => window.clearInterval(fast);
-  }, [activeReceive?.source, activeReceive?.status]);
+  }, [activeTransfers.length, activeReceive?.source, activeReceive?.status]);
 
   // Seeing the Chat tab clears unread badges immediately without clicking each conversation
   useEffect(() => {
@@ -873,6 +1057,14 @@ export default function App() {
           setPendingRtcOffer(null);
           return;
         }
+        if (fileDragOverlay.active) {
+          setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
+          return;
+        }
+        if (showManualPublicIpModal) {
+          setShowManualPublicIpModal(false);
+          return;
+        }
         if (tab === 'settings' || tab === 'staging' || tab === 'receiving') {
           setTab('home');
         }
@@ -916,7 +1108,7 @@ export default function App() {
       window.removeEventListener('whoosh-shortcut', onNativeShortcut);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [tab, rtcState, pairingUrl, incomingPinModal, outgoingPairModal, pendingTofu, pendingRtcOffer]);
+  }, [tab, rtcState, pairingUrl, incomingPinModal, outgoingPairModal, pendingTofu, pendingRtcOffer, fileDragOverlay.active, showManualPublicIpModal]);
 
   const placementTextMap: Record<KvmPlacement, string> = {
     left: '左侧',
@@ -1250,8 +1442,22 @@ export default function App() {
       setRtcState('connected');
       setRtcStatusLabel('WebRTC DataChannel 已就绪');
       setToast('WebRTC 端到端数据通道已打通');
+      try {
+        dc.send(
+          JSON.stringify({
+            type: 'peer_hello',
+            peerId: selfIdentityRef.current?.peer_id || '',
+            displayName: deviceNameRef.current || 'whoosh! Desktop',
+            deviceType: 'desktop',
+            fingerprint: selfIdentityRef.current?.fingerprint || '',
+          }),
+        );
+      } catch {
+        // ignore
+      }
     };
     dc.onclose = () => {
+      setRtcPeer(null);
       setRtcState('idle');
       setRtcStatusLabel('WebRTC 连接已断开');
     };
@@ -1259,6 +1465,10 @@ export default function App() {
       if (typeof evt.data === 'string') {
         const msg = JSON.parse(evt.data) as {
           type: string;
+          peerId?: string;
+          displayName?: string;
+          deviceType?: string;
+          fingerprint?: string;
           offerId?: string;
           accepted?: boolean;
           reason?: string;
@@ -1269,7 +1479,15 @@ export default function App() {
           size?: number;
           text?: string;
         };
-        if (msg.type === 'text' && msg.text) {
+        if (msg.type === 'peer_hello') {
+          const pid = msg.peerId?.trim() || 'webrtc_peer';
+          setRtcPeer({
+            peer_id: pid,
+            display_name: msg.displayName?.trim() || 'WebRTC 已连接设备',
+            device_type: msg.deviceType || 'desktop',
+            fingerprint: msg.fingerprint,
+          });
+        } else if (msg.type === 'text' && msg.text) {
           setToast(`收到对端 WebRTC 文本：${msg.text}`);
         } else if (msg.type === 'file_offer' && msg.offerId && msg.files) {
           if (typeof msg.encrypted === 'boolean' && msg.encrypted !== encryptFileTransferRef.current) {
@@ -1325,12 +1543,15 @@ export default function App() {
           setActiveReceive((prev) => ({
             id: prev?.id || rxBatchRef.current!.offerId,
             source: 'webrtc',
+            direction: 'receive',
             peerName: prev?.peerName || 'WebRTC Peer',
             fileSummary: msg.name!,
             progressPct: prev?.progressPct ?? 0,
             receivedBytes: prev?.receivedBytes ?? 0,
             totalBytes: prev?.totalBytes || msg.size || 0,
+            speedMbps: prev?.speedMbps,
             speedLabel: prev?.speedLabel || '0.0 MB/s',
+            startedAtMs: prev?.startedAtMs || Date.now(),
             status: 'receiving',
           }));
         } else if (msg.type === 'file_eof' && rxFileRef.current) {
@@ -1371,7 +1592,9 @@ export default function App() {
               ? {
                   ...prev,
                   progressPct: batchDone ? 100 : prev.progressPct,
+                  speedMbps,
                   speedLabel: `${speedMbps.toFixed(1)} MB/s`,
+                  completedAtMs: batchDone ? Date.now() : prev.completedAtMs,
                   status: batchDone ? 'completed' : 'receiving',
                   savedPath: res.success ? res.data.saved_path : prev.savedPath,
                 }
@@ -1402,6 +1625,7 @@ export default function App() {
                   receivedBytes: b.receivedTotal,
                   totalBytes: b.totalBytes || prev.totalBytes,
                   progressPct: pct,
+                  speedMbps: mbps,
                   speedLabel: `${mbps.toFixed(1)} MB/s`,
                   status: 'receiving',
                 }
@@ -1445,6 +1669,96 @@ export default function App() {
     }
   };
 
+  const refreshQrBundleForRoom = async (
+    roomId: string,
+    secretKey: string,
+    customPublicIp?: string,
+  ) => {
+    setGeneratingQr(true);
+    let finalLink = `whoosh://pair?r=${roomId}#key=${secretKey}`;
+    let nextMeta: QrBundleMeta | null = null;
+    try {
+      const payload: Record<string, unknown> = {
+        room_id: roomId,
+        secret_key: secretKey,
+        include_public: true,
+      };
+      if (typeof customPublicIp === 'string') {
+        payload.custom_public_ip = customPublicIp;
+      }
+      const bundleRes = await fetch(`${API_BASE}/network/qr_bundle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).then((r) => r.json());
+      if (bundleRes?.success && bundleRes.data?.pairing_url) {
+        finalLink = String(bundleRes.data.pairing_url);
+        nextMeta = {
+          endpointCount: Number(bundleRes.data.endpoint_count || 1),
+          hasLan: Boolean(bundleRes.data.has_lan),
+          hasPublic: Boolean(bundleRes.data.has_public),
+          publicIpAutoFailed: Boolean(bundleRes.data.public_ip_auto_failed),
+          manualPublicIp: bundleRes.data.manual_public_ip
+            ? String(bundleRes.data.manual_public_ip)
+            : undefined,
+          publicSource: bundleRes.data.public_source
+            ? String(bundleRes.data.public_source)
+            : undefined,
+        };
+      }
+    } catch {
+      // fall back to encrypted zero-IP room token
+    }
+    if (qrManuallyClosedRef.current) {
+      setGeneratingQr(false);
+      return;
+    }
+    setQrBundleMeta(nextMeta);
+    setPairingUrl(finalLink);
+    const qr = await QRCode.toDataURL(finalLink, {
+      width: 200,
+      margin: 1,
+      errorCorrectionLevel: 'L',
+    });
+    setQrUrl(qr);
+    setGeneratingQr(false);
+    setRtcStatusLabel(`加密配对码已就绪（房间 ${roomId}），等待扫码接入`);
+  };
+
+  const saveManualPublicIp = async (clearOnly = false) => {
+    const cleaned = clearOnly ? '' : stripIpBrackets(manualPublicIpInput);
+    if (!clearOnly && !isValidIpv4OrIpv6(cleaned)) {
+      showToast('请输入有效的 IPv4 或 IPv6 公网地址（例如 203.0.113.10 或 2408:8207::1）', 'error');
+      return;
+    }
+    setSavingManualPublicIp(true);
+    try {
+      const res = await fetch(`${API_BASE}/network/public_ip`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ public_ip: cleaned }),
+      }).then((r) => r.json());
+      if (!res?.success) {
+        showToast(res?.message || '保存公网 IP 失败', 'error');
+        return;
+      }
+      setShowManualPublicIpModal(false);
+      if (activeRoomId && activeRoomKey) {
+        await refreshQrBundleForRoom(activeRoomId, activeRoomKey, cleaned);
+      } else {
+        await generateQr();
+      }
+      showToast(
+        clearOnly ? '已清除手动公网 IP 并刷新二维码' : `已设置公网 IP (${cleaned}) 并更新二维码`,
+        'success',
+      );
+    } catch {
+      showToast('更新公网 IP 失败，请检查本地服务', 'error');
+    } finally {
+      setSavingManualPublicIp(false);
+    }
+  };
+
   const connectWebRtcRoom = (existingRoom?: string, existingKey?: string) => {
     wsRef.current?.close();
     cleanupWebRtc();
@@ -1477,44 +1791,7 @@ export default function App() {
       if (pkt.type === 'room_created' && pkt.room_id) {
         setActiveRoomId(pkt.room_id);
         setActiveRoomKey(secretKey);
-        setGeneratingQr(true);
-        let finalLink = `whoosh://pair?r=${pkt.room_id}#key=${secretKey}`;
-        let nextMeta: { endpointCount: number; hasLan: boolean; hasPublic: boolean } | null = null;
-        try {
-          const bundleRes = await fetch(`${API_BASE}/network/qr_bundle`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              room_id: pkt.room_id,
-              secret_key: secretKey,
-              include_public: true,
-            }),
-          }).then((r) => r.json());
-          if (bundleRes?.success && bundleRes.data?.pairing_url) {
-            finalLink = String(bundleRes.data.pairing_url);
-            nextMeta = {
-              endpointCount: Number(bundleRes.data.endpoint_count || 1),
-              hasLan: Boolean(bundleRes.data.has_lan),
-              hasPublic: Boolean(bundleRes.data.has_public),
-            };
-          }
-        } catch {
-          // fall back to encrypted zero-IP room token
-        }
-        if (qrManuallyClosedRef.current) {
-          setGeneratingQr(false);
-          return;
-        }
-        setQrBundleMeta(nextMeta);
-        setPairingUrl(finalLink);
-        const qr = await QRCode.toDataURL(finalLink, {
-          width: 200,
-          margin: 1,
-          errorCorrectionLevel: 'L',
-        });
-        setQrUrl(qr);
-        setGeneratingQr(false);
-        setRtcStatusLabel(`加密配对码已就绪（房间 ${pkt.room_id}），等待扫码接入`);
+        await refreshQrBundleForRoom(pkt.room_id, secretKey);
       } else if (pkt.type === 'peer_joined' && pkt.room_id) {
         if (!pcRef.current) {
           createPeerConnection(pkt.room_id, secretKey, isCreatorRef.current);
@@ -1753,46 +2030,300 @@ export default function App() {
     setTab('staging');
   };
 
-  const confirmSendStaged = async () => {
-    if (stagedFiles.length === 0 || sendingBusy) return;
+  const onlineDropTargets: DropTargetDevice[] = [
+    ...peers.map((p) => ({
+      key: `lan:${p.peer_id}`,
+      kind: 'lan' as const,
+      peerId: p.peer_id,
+      displayName: getPeerDisplayTitle(p),
+      subtitle: getPeerStateMeta(p, true).label,
+      deviceType: p.device_type,
+      trusted: isPeerTrusted(p),
+    })),
+    ...(rtcState === 'connected' && (!rtcPeer || !peers.some((p) => p.peer_id === rtcPeer.peer_id))
+      ? [
+          {
+            key: `webrtc:${rtcPeer?.peer_id || 'active'}`,
+            kind: 'webrtc' as const,
+            peerId: rtcPeer?.peer_id || 'webrtc_active',
+            displayName: rtcPeer?.display_name || 'WebRTC 已连接设备',
+            subtitle: 'WebRTC · 在线直连',
+            deviceType: rtcPeer?.device_type || 'desktop',
+            trusted: true,
+          },
+        ]
+      : []),
+  ];
 
-    if (sendMode === 'webrtc') {
-      const dc = dcRef.current;
-      if (!dc || dc.readyState !== 'open') {
-        setToast('WebRTC 尚未连接，请先在「扫码」建立 P2P 连接');
-        return;
+  const streamFilesOverLan = async (
+    peerId: string,
+    peerDisplayName: string,
+    files: File[],
+    chatAttachment: boolean,
+  ): Promise<{ accepted: boolean; transfers: { status?: string }[]; rejectedReason?: string }> => {
+    const totalAllBytes = files.reduce((sum, f) => sum + f.size, 0);
+    const fileSummary =
+      files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 项文件`;
+    const startedAtMs = Date.now();
+    const tempId = `tx_pending_${startedAtMs}`;
+
+    setActiveReceive({
+      id: tempId,
+      source: 'lan',
+      direction: 'send',
+      peerName: peerDisplayName,
+      fileSummary,
+      progressPct: 0,
+      receivedBytes: 0,
+      totalBytes: totalAllBytes,
+      speedMbps: 0,
+      speedLabel: '等待对方确认…',
+      startedAtMs,
+      status: 'waiting_accept',
+    });
+    if (!chatAttachment) {
+      setTab('receiving');
+    }
+
+    const startRes = await fetch(`${API_BASE}/ipc/transfer.stream.start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target_peer_id: peerId,
+        chat_attachment: chatAttachment,
+        files: files.map((f) => ({
+          file_name: f.name,
+          size_bytes: f.size,
+        })),
+      }),
+    }).then((r) => r.json());
+
+    if (!startRes.success) {
+      setActiveReceive((prev) =>
+        prev?.id === tempId ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+      );
+      return {
+        accepted: false,
+        transfers: [],
+        rejectedReason: startRes.message || '发起传输失败',
+      };
+    }
+    if (!startRes.data?.accepted) {
+      const txList = Array.isArray(startRes.data?.transfers)
+        ? (startRes.data.transfers as { status?: string }[])
+        : [];
+      setActiveReceive((prev) =>
+        prev?.id === tempId ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+      );
+      return { accepted: false, transfers: txList };
+    }
+
+    const offerId = String(startRes.data.offer_id || '');
+    const resumeMap = new Map<number, number>();
+    if (Array.isArray(startRes.data?.resume_offsets)) {
+      for (const pair of startRes.data.resume_offsets as [number, number][]) {
+        if (Array.isArray(pair) && pair.length >= 2) {
+          resumeMap.set(Number(pair[0]), Number(pair[1]));
+        }
       }
-      setSendingBusy(true);
-      const offerId = `rtc_tx_${Date.now()}`;
-      const filesMeta = stagedFiles.map((s) => ({ name: s.file.name, size: s.file.size }));
-      const accepted = await new Promise<boolean>((resolve) => {
-        const timer = window.setTimeout(() => {
-          rtcAcceptWaitersRef.current.delete(offerId);
-          resolve(false);
-        }, 60000);
-        rtcAcceptWaitersRef.current.set(offerId, (ok) => {
-          window.clearTimeout(timer);
-          resolve(ok);
-        });
-        dc.send(
-          JSON.stringify({
-            type: 'file_offer',
-            offerId,
-            senderName: deviceName || 'whoosh! Desktop',
-            encrypted: encryptFileTransfer,
-            files: filesMeta,
-          }),
-        );
-        setToast('已发送接收请求，等待对端点击接收...');
+    }
+
+    const streamStartedAt = Date.now();
+    setActiveReceive({
+      id: offerId,
+      source: 'lan',
+      direction: 'send',
+      peerName: peerDisplayName,
+      fileSummary,
+      progressPct: 0,
+      receivedBytes: 0,
+      totalBytes: totalAllBytes,
+      speedMbps: 0,
+      speedLabel: '0.0 MB/s',
+      startedAtMs: streamStartedAt,
+      status: 'sending',
+    });
+
+    const SLICE_SIZE = 4 * 1024 * 1024;
+    let sentSoFar = 0;
+
+    try {
+      for (let idx = 0; idx < files.length; idx++) {
+        const file = files[idx];
+        const itemId = idx + 1;
+        let offset = Math.min(resumeMap.get(itemId) || 0, file.size);
+        sentSoFar += offset;
+
+        if (file.size === 0 && offset === 0) {
+          const emptyRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
+            method: 'POST',
+            headers: {
+              'x-offer-id': offerId,
+              'x-item-id': String(itemId),
+            },
+            body: new ArrayBuffer(0),
+          }).then((r) => r.json());
+          if (!emptyRes.success) {
+            throw new Error(emptyRes.message || '发送分片失败');
+          }
+          continue;
+        }
+
+        while (offset < file.size) {
+          const end = Math.min(offset + SLICE_SIZE, file.size);
+          const ab = await file.slice(offset, end).arrayBuffer();
+          const chunkRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
+            method: 'POST',
+            headers: {
+              'x-offer-id': offerId,
+              'x-item-id': String(itemId),
+            },
+            body: ab,
+          }).then((r) => r.json());
+          if (!chunkRes.success) {
+            throw new Error(chunkRes.message || '发送分片失败');
+          }
+          sentSoFar += ab.byteLength;
+          offset = end;
+          const secs = Math.max((Date.now() - streamStartedAt) / 1000, 0.001);
+          const mbps = sentSoFar / (1024 * 1024) / secs;
+          const speedLabel = mbps >= 10 ? `${mbps.toFixed(1)} MB/s` : `${mbps.toFixed(2)} MB/s`;
+          const pct = totalAllBytes > 0 ? Math.min(100, Math.round((sentSoFar * 100) / totalAllBytes)) : 100;
+          setSendProgressText(`发送中 ${pct}% (${formatBytes(sentSoFar)} / ${formatBytes(totalAllBytes)})`);
+          setActiveReceive((prev) => ({
+            id: offerId,
+            source: 'lan',
+            direction: 'send',
+            peerName: peerDisplayName,
+            fileSummary: file.name,
+            progressPct: pct,
+            receivedBytes: sentSoFar,
+            totalBytes: totalAllBytes,
+            speedMbps: mbps,
+            speedLabel,
+            startedAtMs: prev?.startedAtMs || streamStartedAt,
+            status: 'sending',
+          }));
+        }
+      }
+
+      const finishRes = await fetch(`${API_BASE}/ipc/transfer.stream.finish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offer_id: offerId }),
+      }).then((r) => r.json());
+      if (!finishRes.success) {
+        throw new Error(finishRes.message || '完成传输确认失败');
+      }
+      const txList = Array.isArray(finishRes.data?.transfers)
+        ? (finishRes.data.transfers as { status?: string; speed_label?: string; speed_mbps?: number }[])
+        : [];
+      const finalSpeedLabel = txList[0]?.speed_label;
+      const finalSpeedMbps = txList[0]?.speed_mbps;
+      setActiveReceive((prev) =>
+        prev
+          ? {
+              ...prev,
+              progressPct: 100,
+              receivedBytes: totalAllBytes,
+              speedMbps: finalSpeedMbps ?? prev.speedMbps,
+              speedLabel: finalSpeedLabel || prev.speedLabel,
+              completedAtMs: Date.now(),
+              status: 'completed',
+            }
+          : null,
+      );
+      return { accepted: true, transfers: txList };
+    } catch (err) {
+      setActiveReceive((prev) =>
+        prev
+          ? {
+              ...prev,
+              completedAtMs: Date.now(),
+              status: 'failed',
+            }
+          : null,
+      );
+      await fetch(`${API_BASE}/ipc/transfer.stream.abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offer_id: offerId }),
+      }).catch(() => {});
+      throw err;
+    }
+  };
+
+  const sendFilesViaWebRtc = async (files: File[], targetDisplayName?: string): Promise<boolean> => {
+    const dc = dcRef.current;
+    if (!dc || dc.readyState !== 'open') {
+      setToast('WebRTC 尚未连接，请先在「扫码」建立 P2P 连接');
+      return false;
+    }
+    const peerDisplayName = targetDisplayName || rtcPeer?.display_name || 'WebRTC 对端';
+    const totalAllBytes = files.reduce((sum, f) => sum + f.size, 0);
+    const fileSummary =
+      files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 项文件`;
+    const offerId = `rtc_tx_${Date.now()}`;
+    const startedAtMs = Date.now();
+
+    setSendingBusy(true);
+    setSendProgressText('已发送接收请求，等待对端点击接收…');
+    setActiveReceive({
+      id: offerId,
+      source: 'webrtc',
+      direction: 'send',
+      peerName: peerDisplayName,
+      fileSummary,
+      progressPct: 0,
+      receivedBytes: 0,
+      totalBytes: totalAllBytes,
+      speedMbps: 0,
+      speedLabel: '等待对方确认…',
+      startedAtMs,
+      status: 'waiting_accept',
+    });
+    setTab('receiving');
+
+    const filesMeta = files.map((f) => ({ name: f.name, size: f.size }));
+    const accepted = await new Promise<boolean>((resolve) => {
+      const timer = window.setTimeout(() => {
+        rtcAcceptWaitersRef.current.delete(offerId);
+        resolve(false);
+      }, 60000);
+      rtcAcceptWaitersRef.current.set(offerId, (ok) => {
+        window.clearTimeout(timer);
+        resolve(ok);
       });
+      dc.send(
+        JSON.stringify({
+          type: 'file_offer',
+          offerId,
+          senderName: deviceName || 'whoosh! Desktop',
+          encrypted: encryptFileTransfer,
+          files: filesMeta,
+        }),
+      );
+      setToast('已发送接收请求，等待对端点击接收...');
+    });
 
-      if (!accepted) {
-        setSendingBusy(false);
-        setToast('对端拒收或确认超时');
-        return;
-      }
+    if (!accepted) {
+      setSendingBusy(false);
+      setSendProgressText('');
+      setActiveReceive((prev) =>
+        prev?.id === offerId ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+      );
+      setToast('对端拒收或确认超时');
+      return false;
+    }
 
-      for (const { file } of stagedFiles) {
+    const txStartMs = Date.now();
+    let sentTotal = 0;
+    setActiveReceive((prev) =>
+      prev ? { ...prev, startedAtMs: txStartMs, status: 'sending', speedLabel: '0.0 MB/s' } : prev,
+    );
+
+    try {
+      for (const file of files) {
         dc.send(JSON.stringify({ type: 'file_meta', name: file.name, size: file.size }));
         let offset = 0;
         while (offset < file.size) {
@@ -1808,16 +2339,481 @@ export default function App() {
           const buf = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
           dc.send(buf);
           offset += buf.byteLength;
+          sentTotal += buf.byteLength;
+          const secs = Math.max((Date.now() - txStartMs) / 1000, 0.001);
+          const mbps = sentTotal / (1024 * 1024) / secs;
+          const speedLabel = mbps >= 10 ? `${mbps.toFixed(1)} MB/s` : `${mbps.toFixed(2)} MB/s`;
+          const pct = totalAllBytes > 0 ? Math.min(100, Math.round((sentTotal * 100) / totalAllBytes)) : 100;
+          setSendProgressText(`WebRTC 发送中 ${pct}% (${formatBytes(sentTotal)} / ${formatBytes(totalAllBytes)})`);
+          setActiveReceive((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  fileSummary: file.name,
+                  progressPct: pct,
+                  receivedBytes: sentTotal,
+                  totalBytes: totalAllBytes,
+                  speedMbps: mbps,
+                  speedLabel,
+                  status: 'sending',
+                }
+              : prev,
+          );
           if (file.size > CHUNK_SIZE * 2) {
             await new Promise((r) => setTimeout(r, 15));
           }
         }
         dc.send(JSON.stringify({ type: 'file_eof', name: file.name }));
       }
-      setStagedFiles([]);
-      setSendingBusy(false);
+      setActiveReceive((prev) =>
+        prev
+          ? {
+              ...prev,
+              progressPct: 100,
+              receivedBytes: totalAllBytes,
+              completedAtMs: Date.now(),
+              status: 'completed',
+            }
+          : prev,
+      );
       setToast(`已通过 WebRTC 发送 ${filesMeta.length} 个文件`);
-      setTab('home');
+      return true;
+    } catch {
+      setActiveReceive((prev) =>
+        prev ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+      );
+      showToast('WebRTC 发送中断', 'error');
+      return false;
+    } finally {
+      setSendingBusy(false);
+      setSendProgressText('');
+    }
+  };
+
+  const sendNativePathsViaWebRtc = async (paths: string[], targetDisplayName?: string) => {
+    const dc = dcRef.current;
+    if (!dc || dc.readyState !== 'open') {
+      showToast('WebRTC 尚未连接', 'error');
+      return;
+    }
+    const statRes = await fetch(`${API_BASE}/ipc/native.stat_paths`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths }),
+    }).then((r) => r.json());
+    const filesInfo: { path: string; name: string; size: number }[] = statRes?.data?.files || [];
+    if (filesInfo.length === 0) {
+      showToast('暂仅支持拖拽单个或多个文件通过 WebRTC 直发', 'error');
+      return;
+    }
+    const peerDisplayName = targetDisplayName || rtcPeer?.display_name || 'WebRTC 对端';
+    const totalAllBytes = filesInfo.reduce((sum, f) => sum + (f.size || 0), 0);
+    const fileSummary =
+      filesInfo.length === 1
+        ? filesInfo[0].name
+        : `${filesInfo[0].name} 等 ${filesInfo.length} 项文件`;
+    const offerId = `rtc_tx_${Date.now()}`;
+    const startedAtMs = Date.now();
+
+    setSendingBusy(true);
+    setActiveReceive({
+      id: offerId,
+      source: 'webrtc',
+      direction: 'send',
+      peerName: peerDisplayName,
+      fileSummary,
+      progressPct: 0,
+      receivedBytes: 0,
+      totalBytes: totalAllBytes,
+      speedMbps: 0,
+      speedLabel: '等待对方确认…',
+      startedAtMs,
+      status: 'waiting_accept',
+    });
+    setTab('receiving');
+
+    const accepted = await new Promise<boolean>((resolve) => {
+      const timer = window.setTimeout(() => {
+        rtcAcceptWaitersRef.current.delete(offerId);
+        resolve(false);
+      }, 60000);
+      rtcAcceptWaitersRef.current.set(offerId, (ok) => {
+        window.clearTimeout(timer);
+        resolve(ok);
+      });
+      dc.send(
+        JSON.stringify({
+          type: 'file_offer',
+          offerId,
+          senderName: deviceName || 'whoosh! Desktop',
+          encrypted: encryptFileTransfer,
+          files: filesInfo.map((f) => ({ name: f.name, size: f.size })),
+        }),
+      );
+    });
+
+    if (!accepted) {
+      setSendingBusy(false);
+      setActiveReceive((prev) =>
+        prev?.id === offerId ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+      );
+      showToast('对端拒收或确认超时', 'error');
+      return;
+    }
+
+    const txStartMs = Date.now();
+    let sentTotal = 0;
+    setActiveReceive((prev) =>
+      prev ? { ...prev, startedAtMs: txStartMs, status: 'sending', speedLabel: '0.0 MB/s' } : prev,
+    );
+
+    try {
+      for (const f of filesInfo) {
+        dc.send(JSON.stringify({ type: 'file_meta', name: f.name, size: f.size }));
+        let offset = 0;
+        while (offset < f.size) {
+          if (dc.bufferedAmount > HIGH_WATERMARK) {
+            await new Promise<void>((resolve) => {
+              const onLow = () => {
+                dc.removeEventListener('bufferedamountlow', onLow);
+                resolve();
+              };
+              dc.addEventListener('bufferedamountlow', onLow);
+            });
+          }
+          const resp = await fetch(`${API_BASE}/ipc/native.read_path_chunk`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: f.path, offset, length: CHUNK_SIZE }),
+          });
+          if (!resp.ok) throw new Error('读取本地文件失败');
+          const buf = await resp.arrayBuffer();
+          if (buf.byteLength === 0) break;
+          dc.send(buf);
+          offset += buf.byteLength;
+          sentTotal += buf.byteLength;
+          const secs = Math.max((Date.now() - txStartMs) / 1000, 0.001);
+          const mbps = sentTotal / (1024 * 1024) / secs;
+          const speedLabel = mbps >= 10 ? `${mbps.toFixed(1)} MB/s` : `${mbps.toFixed(2)} MB/s`;
+          const pct = totalAllBytes > 0 ? Math.min(100, Math.round((sentTotal * 100) / totalAllBytes)) : 100;
+          setActiveReceive((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  fileSummary: f.name,
+                  progressPct: pct,
+                  receivedBytes: sentTotal,
+                  totalBytes: totalAllBytes,
+                  speedMbps: mbps,
+                  speedLabel,
+                  status: 'sending',
+                }
+              : prev,
+          );
+          if (f.size > CHUNK_SIZE * 2) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+        }
+        dc.send(JSON.stringify({ type: 'file_eof', name: f.name }));
+      }
+      setActiveReceive((prev) =>
+        prev
+          ? {
+              ...prev,
+              progressPct: 100,
+              receivedBytes: totalAllBytes,
+              completedAtMs: Date.now(),
+              status: 'completed',
+            }
+          : prev,
+      );
+      showToast(`已通过 WebRTC 发送 ${filesInfo.length} 个文件`, 'success');
+    } catch {
+      setActiveReceive((prev) =>
+        prev ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+      );
+      showToast('WebRTC 发送中断', 'error');
+    } finally {
+      setSendingBusy(false);
+    }
+  };
+
+  const sendDroppedNativePathsToTarget = async (target: DropTargetDevice, paths: string[]) => {
+    if (paths.length === 0 || sendingBusy) return;
+    if (target.kind === 'webrtc') {
+      await sendNativePathsViaWebRtc(paths, target.displayName);
+      return;
+    }
+    const statRes = await fetch(`${API_BASE}/ipc/native.stat_paths`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths }),
+    })
+      .then((r) => r.json())
+      .catch(() => null);
+    const statFiles: { name: string; size: number }[] = statRes?.data?.files || [];
+    const totalBytes = statFiles.reduce((s, f) => s + (f.size || 0), 0);
+    const names = paths.map((p) => p.split(/[/\\]/).pop() || p);
+    const summary = names.length === 1 ? names[0] : `${names[0]} 等 ${names.length} 项文件`;
+    const startedAtMs = Date.now();
+    const pendingId = `drop_tx_${startedAtMs}`;
+
+    setTargetPeer(target.peerId);
+    setSendMode('lan');
+    setSendingBusy(true);
+    setActiveReceive({
+      id: pendingId,
+      source: 'lan',
+      direction: 'send',
+      peerName: target.displayName,
+      fileSummary: summary,
+      progressPct: 0,
+      receivedBytes: 0,
+      totalBytes,
+      speedMbps: 0,
+      speedLabel: '正在连接对端…',
+      startedAtMs,
+      status: 'waiting_accept',
+    });
+    setTab('receiving');
+
+    try {
+      const res = await fetch(`${API_BASE}/ipc/transfer.send_paths`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_peer_id: target.peerId, paths }),
+      }).then((r) => r.json());
+      if (!res?.success) {
+        setActiveReceive((prev) =>
+          prev?.id === pendingId ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+        );
+        showToast(res?.message || '发送失败', 'error');
+        await loadAll();
+        return;
+      }
+      if (!res.data?.accepted) {
+        setActiveReceive((prev) =>
+          prev?.id === pendingId ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+        );
+        showToast('对端已取消接收', 'error');
+        await loadAll();
+        return;
+      }
+      const firstTx = res.data?.transfer as TransferItem | undefined;
+      setActiveReceive((prev) =>
+        prev
+          ? {
+              ...prev,
+              progressPct: 100,
+              receivedBytes: prev.totalBytes || firstTx?.file_size_bytes || prev.receivedBytes,
+              speedMbps: firstTx?.speed_mbps ?? prev.speedMbps,
+              speedLabel: firstTx?.speed_label || prev.speedLabel,
+              completedAtMs: Date.now(),
+              status: 'completed',
+            }
+          : null,
+      );
+      showToast(`已发送 ${paths.length} 项文件至 ${target.displayName}`, 'success');
+      await loadAll();
+    } catch {
+      setActiveReceive((prev) =>
+        prev ? { ...prev, status: 'failed', completedAtMs: Date.now() } : prev,
+      );
+      showToast('直传发送失败', 'error');
+    } finally {
+      setSendingBusy(false);
+    }
+  };
+
+  const sendDroppedDomFilesToTarget = async (target: DropTargetDevice, files: File[]) => {
+    if (files.length === 0 || sendingBusy) return;
+    if (target.kind === 'webrtc') {
+      await sendFilesViaWebRtc(files, target.displayName);
+      return;
+    }
+    setTargetPeer(target.peerId);
+    setSendMode('lan');
+    setSendingBusy(true);
+    setSendProgressText('正在等待对方确认接收…');
+    try {
+      const outcome = await streamFilesOverLan(target.peerId, target.displayName, files, false);
+      if (outcome.rejectedReason) {
+        showToast(outcome.rejectedReason, 'error');
+        await loadAll();
+        return;
+      }
+      if (!outcome.accepted) {
+        showToast('对端已取消接收', 'error');
+        await loadAll();
+        return;
+      }
+      showToast(`已发送 ${files.length} 项文件至 ${target.displayName}`, 'success');
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送失败', 'error');
+      await loadAll();
+    } finally {
+      setSendingBusy(false);
+      setSendProgressText('');
+    }
+  };
+
+  const dragCtxRef = useRef<{
+    targets: DropTargetDevice[];
+    overlayMode: 'native' | 'dom';
+    hoveredKey: string | null;
+    sendNative: typeof sendDroppedNativePathsToTarget;
+    sendDom: typeof sendDroppedDomFilesToTarget;
+  }>({
+    targets: onlineDropTargets,
+    overlayMode: fileDragOverlay.mode,
+    hoveredKey: fileDragOverlay.hoveredKey,
+    sendNative: sendDroppedNativePathsToTarget,
+    sendDom: sendDroppedDomFilesToTarget,
+  });
+  dragCtxRef.current = {
+    targets: onlineDropTargets,
+    overlayMode: fileDragOverlay.mode,
+    hoveredKey: fileDragOverlay.hoveredKey,
+    sendNative: sendDroppedNativePathsToTarget,
+    sendDom: sendDroppedDomFilesToTarget,
+  };
+
+  useEffect(() => {
+    let domDepth = 0;
+    const resolveHoveredKey = (x: number, y: number): string | null => {
+      const el = document.elementFromPoint(x, y) as HTMLElement | null;
+      const card = el?.closest('[data-drop-peer-key]') as HTMLElement | null;
+      return card?.getAttribute('data-drop-peer-key') || null;
+    };
+
+    const onNativeDrag = (evt: Event) => {
+      const detail = (
+        evt as CustomEvent<{
+          phase: 'enter' | 'over' | 'drop' | 'leave';
+          paths?: string[];
+          x?: number;
+          y?: number;
+        }>
+      ).detail;
+      if (!detail) return;
+      const x = detail.x ?? 0;
+      const y = detail.y ?? 0;
+      if (detail.phase === 'enter') {
+        const paths = Array.isArray(detail.paths) ? detail.paths : [];
+        const fileNames = paths.map((p) => p.split(/[/\\]/).pop() || p);
+        setFileDragOverlay({
+          active: true,
+          mode: 'native',
+          paths,
+          fileNames,
+          hoveredKey: resolveHoveredKey(x, y),
+        });
+      } else if (detail.phase === 'over') {
+        const hk = resolveHoveredKey(x, y);
+        setFileDragOverlay((prev) =>
+          prev.active ? { ...prev, hoveredKey: hk } : prev,
+        );
+      } else if (detail.phase === 'leave') {
+        setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
+      } else if (detail.phase === 'drop') {
+        const paths = Array.isArray(detail.paths) ? detail.paths : [];
+        const dropKey = resolveHoveredKey(x, y) || dragCtxRef.current.hoveredKey;
+        const matched = dropKey
+          ? dragCtxRef.current.targets.find((t) => t.key === dropKey)
+          : undefined;
+        setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
+        if (matched && paths.length > 0) {
+          void dragCtxRef.current.sendNative(matched, paths);
+        } else if (paths.length > 0) {
+          showToast('请将文件直接拖放到任意在线设备卡片上以发送', 'info');
+        }
+      }
+    };
+
+    const hasFilePayload = (dt: DataTransfer | null): boolean => {
+      if (!dt) return false;
+      return Array.from(dt.types || []).includes('Files');
+    };
+
+    const onDomDragEnter = (e: DragEvent) => {
+      if (!hasFilePayload(e.dataTransfer) || dragCtxRef.current.overlayMode === 'native') return;
+      e.preventDefault();
+      domDepth += 1;
+      const names = Array.from(e.dataTransfer?.files || []).map((f) => f.name);
+      setFileDragOverlay((prev) => ({
+        active: true,
+        mode: 'dom',
+        paths: [],
+        fileNames: names.length > 0 ? names : prev.fileNames,
+        hoveredKey: resolveHoveredKey(e.clientX, e.clientY),
+      }));
+    };
+
+    const onDomDragOver = (e: DragEvent) => {
+      if (!hasFilePayload(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+      if (dragCtxRef.current.overlayMode !== 'native') {
+        const hk = resolveHoveredKey(e.clientX, e.clientY);
+        setFileDragOverlay((prev) =>
+          prev.active && prev.hoveredKey !== hk ? { ...prev, hoveredKey: hk } : prev,
+        );
+      }
+    };
+
+    const onDomDragLeave = (e: DragEvent) => {
+      if (dragCtxRef.current.overlayMode === 'native') return;
+      if (e.relatedTarget === null || domDepth <= 1) {
+        domDepth = 0;
+        setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
+      } else {
+        domDepth = Math.max(0, domDepth - 1);
+      }
+    };
+
+    const onDomDrop = (e: DragEvent) => {
+      if (!hasFilePayload(e.dataTransfer) || dragCtxRef.current.overlayMode === 'native') return;
+      e.preventDefault();
+      domDepth = 0;
+      const files = Array.from(e.dataTransfer?.files || []);
+      const dropKey = resolveHoveredKey(e.clientX, e.clientY) || dragCtxRef.current.hoveredKey;
+      const matched = dropKey
+        ? dragCtxRef.current.targets.find((t) => t.key === dropKey)
+        : undefined;
+      setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null });
+      if (matched && files.length > 0) {
+        void dragCtxRef.current.sendDom(matched, files);
+      } else if (files.length > 0) {
+        showToast('请将文件直接拖放到任意在线设备卡片上以发送', 'info');
+      }
+    };
+
+    window.addEventListener('whoosh-file-drag', onNativeDrag);
+    window.addEventListener('dragenter', onDomDragEnter);
+    window.addEventListener('dragover', onDomDragOver);
+    window.addEventListener('dragleave', onDomDragLeave);
+    window.addEventListener('drop', onDomDrop);
+    return () => {
+      window.removeEventListener('whoosh-file-drag', onNativeDrag);
+      window.removeEventListener('dragenter', onDomDragEnter);
+      window.removeEventListener('dragover', onDomDragOver);
+      window.removeEventListener('dragleave', onDomDragLeave);
+      window.removeEventListener('drop', onDomDrop);
+    };
+  }, []);
+
+  const confirmSendStaged = async () => {
+    if (stagedFiles.length === 0 || sendingBusy) return;
+
+    if (sendMode === 'webrtc') {
+      const files = stagedFiles.map((s) => s.file);
+      const ok = await sendFilesViaWebRtc(files);
+      if (ok) {
+        setStagedFiles([]);
+      }
       return;
     }
 
@@ -1833,122 +2829,12 @@ export default function App() {
       return;
     }
 
-    const streamFilesOverLan = async (
-      peerId: string,
-      files: File[],
-      chatAttachment: boolean,
-    ): Promise<{ accepted: boolean; transfers: { status?: string }[]; rejectedReason?: string }> => {
-      const startRes = await fetch(`${API_BASE}/ipc/transfer.stream.start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          target_peer_id: peerId,
-          chat_attachment: chatAttachment,
-          files: files.map((f) => ({
-            file_name: f.name,
-            size_bytes: f.size,
-          })),
-        }),
-      }).then((r) => r.json());
-
-      if (!startRes.success) {
-        return {
-          accepted: false,
-          transfers: [],
-          rejectedReason: startRes.message || '发起传输失败',
-        };
-      }
-      if (!startRes.data?.accepted) {
-        const txList = Array.isArray(startRes.data?.transfers)
-          ? (startRes.data.transfers as { status?: string }[])
-          : [];
-        return { accepted: false, transfers: txList };
-      }
-
-      const offerId = String(startRes.data.offer_id || '');
-      const resumeMap = new Map<number, number>();
-      if (Array.isArray(startRes.data?.resume_offsets)) {
-        for (const pair of startRes.data.resume_offsets as [number, number][]) {
-          if (Array.isArray(pair) && pair.length >= 2) {
-            resumeMap.set(Number(pair[0]), Number(pair[1]));
-          }
-        }
-      }
-
-      const SLICE_SIZE = 4 * 1024 * 1024;
-      const totalAllBytes = files.reduce((sum, f) => sum + f.size, 0);
-      let sentSoFar = 0;
-
-      try {
-        for (let idx = 0; idx < files.length; idx++) {
-          const file = files[idx];
-          const itemId = idx + 1;
-          let offset = Math.min(resumeMap.get(itemId) || 0, file.size);
-          sentSoFar += offset;
-
-          if (file.size === 0 && offset === 0) {
-            const emptyRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
-              method: 'POST',
-              headers: {
-                'x-offer-id': offerId,
-                'x-item-id': String(itemId),
-              },
-              body: new ArrayBuffer(0),
-            }).then((r) => r.json());
-            if (!emptyRes.success) {
-              throw new Error(emptyRes.message || '发送分片失败');
-            }
-            continue;
-          }
-
-          while (offset < file.size) {
-            const end = Math.min(offset + SLICE_SIZE, file.size);
-            const ab = await file.slice(offset, end).arrayBuffer();
-            const chunkRes = await fetch(`${API_BASE}/ipc/transfer.stream.chunk`, {
-              method: 'POST',
-              headers: {
-                'x-offer-id': offerId,
-                'x-item-id': String(itemId),
-              },
-              body: ab,
-            }).then((r) => r.json());
-            if (!chunkRes.success) {
-              throw new Error(chunkRes.message || '发送分片失败');
-            }
-            sentSoFar += ab.byteLength;
-            offset = end;
-            const pct = totalAllBytes > 0 ? Math.min(100, Math.round((sentSoFar * 100) / totalAllBytes)) : 100;
-            setSendProgressText(`发送中 ${pct}% (${formatBytes(sentSoFar)} / ${formatBytes(totalAllBytes)})`);
-          }
-        }
-
-        const finishRes = await fetch(`${API_BASE}/ipc/transfer.stream.finish`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ offer_id: offerId }),
-        }).then((r) => r.json());
-        if (!finishRes.success) {
-          throw new Error(finishRes.message || '完成传输确认失败');
-        }
-        const txList = Array.isArray(finishRes.data?.transfers)
-          ? (finishRes.data.transfers as { status?: string }[])
-          : [];
-        return { accepted: true, transfers: txList };
-      } catch (err) {
-        await fetch(`${API_BASE}/ipc/transfer.stream.abort`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ offer_id: offerId }),
-        }).catch(() => {});
-        throw err;
-      }
-    };
-
     setSendingBusy(true);
     setSendProgressText('正在等待对方确认接收…');
     try {
       const outcome = await streamFilesOverLan(
         recipientObj.peer_id,
+        getPeerDisplayTitle(recipientObj),
         stagedFiles.map((s) => s.file),
         false,
       );
@@ -1966,7 +2852,6 @@ export default function App() {
       }
       showToast(`已发送 ${stagedFiles.length} 项文件至 ${recipientObj.display_name}`, 'success');
       setStagedFiles([]);
-      setTab('home');
       await loadAll();
     } catch (err) {
       showToast(err instanceof Error ? err.message : '发送失败', 'error');
@@ -1985,12 +2870,15 @@ export default function App() {
       setActiveReceive({
         id: offer.offer_id,
         source: 'lan',
+        direction: 'receive',
         peerName: offer.sender_name,
         fileSummary: offer.files_summary,
         progressPct: 0,
         receivedBytes: 0,
         totalBytes: offer.total_bytes || 0,
+        speedMbps: 0,
         speedLabel: '0.0 MB/s',
+        startedAtMs: Date.now(),
         status: 'receiving',
       });
       setTab('receiving');
@@ -2034,12 +2922,15 @@ export default function App() {
       setActiveReceive({
         id: offer.offerId,
         source: 'webrtc',
+        direction: 'receive',
         peerName: offer.senderName,
         fileSummary: summary,
         progressPct: 0,
         receivedBytes: 0,
         totalBytes: offer.totalBytes,
+        speedMbps: 0,
         speedLabel: '0.0 MB/s',
+        startedAtMs: Date.now(),
         status: 'receiving',
       });
       setTab('receiving');
@@ -2186,7 +3077,9 @@ export default function App() {
             >
               ← 返回
             </button>
-            <h1 style={{ margin: 0, fontSize: 22 }}>实时接收进度</h1>
+            <h1 style={{ margin: 0, fontSize: 22 }}>
+              {activeReceive?.direction === 'send' ? '实时发送进度' : '实时接收进度'}
+            </h1>
           </div>
         ) : (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -2331,28 +3224,52 @@ export default function App() {
         </div>
       )}
 
-      {/* Top suspended live receive progress bar */}
-      {activeReceive && tab !== 'receiving' && (
+      {/* Top suspended live send/receive progress bar */}
+      {activeReceive && tab !== 'receiving' && (() => {
+        const timing = computeTransferTiming({
+          startedAtMs: activeReceive.startedAtMs,
+          completedAtMs: activeReceive.completedAtMs,
+          nowMs: nowTickMs,
+          transferredBytes: activeReceive.receivedBytes,
+          totalBytes: activeReceive.totalBytes,
+          speedMbps: activeReceive.speedMbps,
+          status: activeReceive.status,
+        });
+        const isSend = activeReceive.direction === 'send';
+        const isBusy =
+          activeReceive.status === 'receiving' ||
+          activeReceive.status === 'sending' ||
+          activeReceive.status === 'waiting_accept';
+        return (
         <div
           className="top-notify-bar"
           data-testid="desk-top-receive-bar"
           style={{ cursor: 'pointer', flexShrink: 0 }}
           onClick={() => setTab('receiving')}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div>
               <strong>
                 {activeReceive.status === 'completed'
-                  ? `✓ 接收完成 · ${activeReceive.fileSummary}`
-                  : `正在接收来自 ${activeReceive.peerName} · ${activeReceive.fileSummary}`}
+                  ? `✓ ${isSend ? '发送完成' : '接收完成'} · ${activeReceive.fileSummary}`
+                  : activeReceive.status === 'failed'
+                    ? `✕ ${isSend ? '发送中断' : '接收中断'} · ${activeReceive.fileSummary}`
+                    : activeReceive.status === 'waiting_accept'
+                      ? `等待 ${activeReceive.peerName} 确认接收 · ${activeReceive.fileSummary}`
+                      : isSend
+                        ? `正在发送至 ${activeReceive.peerName} · ${activeReceive.fileSummary}`
+                        : `正在接收来自 ${activeReceive.peerName} · ${activeReceive.fileSummary}`}
               </strong>
               <span style={{ marginLeft: 10, fontSize: 13, fontWeight: 700, color: '#166534' }}>
                 {activeReceive.progressPct}% · {activeReceive.speedLabel}
               </span>
+              <span style={{ marginLeft: 10, fontSize: 12, color: '#334155' }}>
+                {timing.elapsedLabel} · {timing.etaLabel}
+              </span>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--accent)' }}>查看详情 ›</span>
-              {activeReceive.status !== 'receiving' && (
+              {!isBusy && (
                 <button
                   className="pill-btn"
                   style={{ padding: '4px 10px', fontSize: 12, background: 'rgba(255,255,255,0.85)' }}
@@ -2371,6 +3288,118 @@ export default function App() {
               className="notify-progress-fill"
               style={{ width: `${Math.max(4, activeReceive.progressPct)}%` }}
             />
+          </div>
+        </div>
+        );
+      })()}
+
+      {/* Full-window drag-to-send centered online device grid */}
+      {fileDragOverlay.active && (
+        <div
+          className="file-drop-overlay"
+          data-testid="desk-file-drop-overlay"
+          onClick={() =>
+            setFileDragOverlay({ active: false, mode: 'dom', paths: [], fileNames: [], hoveredKey: null })
+          }
+        >
+          <div className="file-drop-sheet" onClick={(e) => e.stopPropagation()}>
+            <h2 style={{ margin: '0 0 6px' }}>拖放文件到设备卡片上直接发送</h2>
+            <div style={{ fontSize: 13, color: 'var(--muted)' }}>
+              {fileDragOverlay.fileNames.length > 0
+                ? `待发送：${fileDragOverlay.fileNames.slice(0, 3).join('、')}${fileDragOverlay.fileNames.length > 3 ? ` 等 ${fileDragOverlay.fileNames.length} 项` : ''}`
+                : '松手前将文件悬停在下方任意在线设备卡片上即可立即发出'}
+            </div>
+
+            {onlineDropTargets.length === 0 ? (
+              <div style={{ padding: '36px 16px', color: 'var(--muted)', fontSize: 14 }}>
+                当前暂无在线设备（请先在局域网发现设备或通过二维码/WebRTC 配对连接）
+              </div>
+            ) : (
+              <div className="drop-device-grid" data-testid="desk-drop-device-grid">
+                {onlineDropTargets.map((target) => {
+                  const isHovered = fileDragOverlay.hoveredKey === target.key;
+                  return (
+                    <div
+                      key={target.key}
+                      data-drop-peer-key={target.key}
+                      data-testid={`desk-drop-target-${target.peerId}`}
+                      className={`drop-device-card ${isHovered ? 'is-hovered' : ''}`}
+                    >
+                      <span className="peer-3d-box" style={{ width: 54, height: 54, borderRadius: 16 }}>
+                        <img
+                          className="peer-3d-thumb"
+                          src={getPeerImageSrc(target.deviceType)}
+                          alt={target.displayName}
+                        />
+                        <span className="peer-dot" />
+                      </span>
+                      <strong style={{ fontSize: 15, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {target.displayName}
+                      </strong>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--accent)' }}>
+                        {target.subtitle}
+                      </span>
+                      <span style={{ fontSize: 11, color: isHovered ? 'var(--accent)' : 'var(--muted)' }}>
+                        {isHovered ? '松手立即发送给此设备' : '拖放到这里'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Manual Public IP (IPv4 / IPv6) Configuration Modal */}
+      {showManualPublicIpModal && (
+        <div
+          className="modal-backdrop"
+          data-testid="desk-manual-public-ip-modal"
+          onClick={() => setShowManualPublicIpModal(false)}
+        >
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: '0 0 6px' }}>手动设置公网 IP（支持 IPv4 / IPv6）</h3>
+            <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--muted)', lineHeight: 1.5 }}>
+              当自动探测公网出口失败（或需使用主机公网 IPv6 直连）时，可在此填写公网 IP，保存后会自动加密写入并刷新配对二维码。
+            </p>
+            <input
+              className="desk-input"
+              data-testid="desk-manual-public-ip-input"
+              value={manualPublicIpInput}
+              onChange={(e) => setManualPublicIpInput(e.target.value)}
+              placeholder="例如 203.0.113.10 或 2408:8207:1800::1"
+              style={{ marginBottom: 14 }}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+              {qrBundleMeta?.manualPublicIp && (
+                <button
+                  type="button"
+                  className="pill-btn danger"
+                  disabled={savingManualPublicIp}
+                  onClick={() => void saveManualPublicIp(true)}
+                >
+                  清除手动 IP
+                </button>
+              )}
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={savingManualPublicIp}
+                onClick={() => setShowManualPublicIpModal(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="desk-save-manual-ip-btn"
+                disabled={savingManualPublicIp}
+                onClick={() => void saveManualPublicIp(false)}
+              >
+                {savingManualPublicIp ? '正在更新二维码…' : '保存并更新二维码'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2758,17 +3787,37 @@ export default function App() {
 
             <div className="soft-card desk-pane-scroll">
               {(() => {
+                const rtcOnlinePeer: Peer[] =
+                  rtcState === 'connected' && (!rtcPeer || !peers.some((p) => p.peer_id === rtcPeer.peer_id))
+                    ? [
+                        {
+                          peer_id: rtcPeer?.peer_id || 'webrtc_active',
+                          display_name: rtcPeer?.display_name || 'WebRTC 已连接设备',
+                          device_type: rtcPeer?.device_type || 'desktop',
+                          fingerprint: rtcPeer?.fingerprint,
+                          transport: 'webrtc',
+                          network_hint: 'WebRTC · 在线直连',
+                          trust_level: 'verified_session',
+                          accent_hex: '#D0F0DC',
+                          online: true,
+                        },
+                      ]
+                    : [];
+                const onlineList = [
+                  ...peers.map((p) => ({ ...p, online: true })),
+                  ...rtcOnlinePeer,
+                ];
                 const offlineTrusted = trustedPeers
-                  .filter((tp) => !peers.some((p) => p.peer_id === tp.peer_id))
+                  .filter((tp) => !onlineList.some((p) => p.peer_id === tp.peer_id))
                   .map((tp) => ({ ...tp, online: false }));
                 const displayPeers = [
-                  ...peers.map((p) => ({ ...p, online: true })),
+                  ...onlineList,
                   ...offlineTrusted,
                 ];
                 return (
                   <>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8 }}>
-                      <h3 style={{ margin: 0 }}>附近与已信任设备 ({peers.length} 在线)</h3>
+                      <h3 style={{ margin: 0 }}>附近与已信任设备 ({onlineList.length} 在线)</h3>
                       <div className="view-seg" data-testid="desk-peer-view-toggle">
                         <button
                           type="button"
@@ -2810,6 +3859,11 @@ export default function App() {
                           const onTapPeer = (rect: DOMRect) => {
                             if (!isOnline) {
                               showToast(`${label} 当前中断不在线`, 'info');
+                              return;
+                            }
+                            if (p.transport === 'webrtc') {
+                              setSendMode('webrtc');
+                              stageFileRef.current?.click();
                               return;
                             }
                             void handlePeerCardClick(p, rect);
@@ -2899,8 +3953,42 @@ export default function App() {
           </div>
 
           <div className="soft-card desk-pane-scroll">
+            {(() => {
+              const localPendingInProgress: TransferItem[] =
+                activeReceive &&
+                (activeReceive.source === 'webrtc' ||
+                  (activeReceive.source === 'lan' && activeReceive.status === 'waiting_accept')) &&
+                (activeReceive.status === 'waiting_accept' ||
+                  activeReceive.status === 'sending' ||
+                  activeReceive.status === 'receiving')
+                  ? [
+                      {
+                        transfer_id: activeReceive.id,
+                        peer_name: activeReceive.peerName,
+                        direction: activeReceive.direction,
+                        file_name: activeReceive.fileSummary,
+                        file_size_bytes: activeReceive.totalBytes,
+                        received_bytes: activeReceive.receivedBytes,
+                        speed_mbps: activeReceive.speedMbps,
+                        speed_label: activeReceive.speedLabel,
+                        progress_pct: activeReceive.progressPct,
+                        status: 'transferring',
+                        created_at_ms: activeReceive.startedAtMs,
+                      },
+                    ]
+                  : [];
+              const inProgressRecords: TransferItem[] = [
+                ...activeTransfers,
+                ...(activeTransfers.length === 0 || activeReceive?.source === 'webrtc'
+                  ? localPendingInProgress.filter(
+                      (rt) => !activeTransfers.some((at) => at.transfer_id === rt.transfer_id),
+                    )
+                  : []),
+              ];
+              return (
+                <>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-              <h3 style={{ margin: 0 }}>传输记录 ({history.length})</h3>
+              <h3 style={{ margin: 0 }}>传输记录 ({inProgressRecords.length + history.length})</h3>
               {history.length > 0 && (
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {historySelectMode && (
@@ -2954,7 +4042,52 @@ export default function App() {
                 </div>
               )}
             </div>
-            {history.length === 0 ? (
+            {inProgressRecords.map((act) => {
+              const totalB = act.file_size_bytes || 0;
+              const doneB = act.received_bytes || 0;
+              const isSend = act.direction === 'send';
+              const timing = computeTransferTiming({
+                startedAtMs: act.created_at_ms,
+                nowMs: nowTickMs,
+                transferredBytes: doneB,
+                totalBytes: totalB,
+                speedMbps: act.speed_mbps,
+                status: isSend ? 'sending' : 'receiving',
+              });
+              return (
+                <div
+                  key={`active_${act.transfer_id}`}
+                  data-testid={`desk-history-active-${act.transfer_id}`}
+                  className="history-active-card"
+                  onClick={() => setTab('receiving')}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontWeight: 800, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {act.file_name}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                        {isSend ? `正在发送 → ${act.peer_name}` : `正在接收 ← ${act.peer_name}`} · {act.speed_label}
+                      </div>
+                    </div>
+                    <strong style={{ fontSize: 15, color: 'var(--accent)', fontVariantNumeric: 'tabular-nums' }}>
+                      {act.progress_pct}%
+                    </strong>
+                  </div>
+                  <div className="notify-progress-track" style={{ height: 8, margin: '4px 0 6px' }}>
+                    <div
+                      className="notify-progress-fill"
+                      style={{ width: `${Math.max(4, act.progress_pct)}%` }}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 11, color: '#334155', flexWrap: 'wrap' }}>
+                    <span>{formatBytes(doneB)} / {formatBytes(totalB)}</span>
+                    <span>{timing.elapsedLabel} · {timing.etaLabel}</span>
+                  </div>
+                </div>
+              );
+            })}
+            {inProgressRecords.length === 0 && history.length === 0 ? (
               <p style={{ color: 'var(--muted)' }}>暂无历史传输记录</p>
             ) : (
               history.map((item) => {
@@ -3036,6 +4169,9 @@ export default function App() {
                 );
               })
             )}
+                </>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -3143,14 +4279,34 @@ export default function App() {
         </div>
       )}
 
-      {/* Requirement 3 View: Live Receive Progress Screen */}
-      {tab === 'receiving' && activeReceive && (
+      {/* Requirement 3 View: Live Send & Receive Progress Screen */}
+      {tab === 'receiving' && activeReceive && (() => {
+        const isSend = activeReceive.direction === 'send';
+        const timing = computeTransferTiming({
+          startedAtMs: activeReceive.startedAtMs,
+          completedAtMs: activeReceive.completedAtMs,
+          nowMs: nowTickMs,
+          transferredBytes: activeReceive.receivedBytes,
+          totalBytes: activeReceive.totalBytes,
+          speedMbps: activeReceive.speedMbps,
+          status: activeReceive.status,
+        });
+        const statusHeadline =
+          activeReceive.status === 'completed'
+            ? `${isSend ? '发送完成' : '接收完成'} · ${activeReceive.speedLabel}`
+            : activeReceive.status === 'failed'
+              ? `${isSend ? '发送中断' : '接收中断'}`
+              : activeReceive.status === 'waiting_accept'
+                ? '等待对端确认接收…'
+                : activeReceive.speedLabel;
+        return (
         <div className="desk-scroll-page">
         <div className="soft-card" data-testid="desk-receive-screen" style={{ background: 'var(--bg-band)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
             <div>
               <div style={{ fontSize: 13, color: 'var(--muted)' }}>
-                来自 {activeReceive.peerName} · {activeReceive.source === 'webrtc' ? 'WebRTC 端到端通道' : 'LAN 高速直传'}
+                {isSend ? `发送至 ${activeReceive.peerName}` : `来自 ${activeReceive.peerName}`} ·{' '}
+                {activeReceive.source === 'webrtc' ? 'WebRTC 端到端通道' : 'LAN 高速直传'}
               </div>
               <h2 style={{ margin: '4px 0' }}>{activeReceive.fileSummary}</h2>
             </div>
@@ -3166,18 +4322,37 @@ export default function App() {
             />
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, color: 'var(--muted)', marginBottom: 18 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, color: 'var(--muted)', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
             <span>
               {formatBytes(activeReceive.receivedBytes)} / {formatBytes(activeReceive.totalBytes)}
             </span>
             <span style={{ fontWeight: 700, color: 'var(--accent)' }}>
-              {activeReceive.status === 'completed' ? `已完成 · ${activeReceive.speedLabel}` : activeReceive.speedLabel}
+              {statusHeadline}
             </span>
+          </div>
+
+          <div
+            data-testid="desk-transfer-timing"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              fontSize: 13,
+              color: '#334155',
+              background: 'rgba(255,255,255,0.68)',
+              padding: '8px 12px',
+              borderRadius: 12,
+              marginBottom: 18,
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <span>{timing.elapsedLabel}</span>
+            <strong style={{ color: 'var(--ink)' }}>{timing.etaLabel}</strong>
           </div>
 
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
             <button className="pill-btn" onClick={() => setTab('home')}>
-              返回主页（后台继续接收）
+              {isSend ? '返回主页（后台继续发送）' : '返回主页（后台继续接收）'}
             </button>
             {activeReceive.savedPath && (
               <button
@@ -3196,7 +4371,8 @@ export default function App() {
           </div>
         </div>
         </div>
-      )}
+        );
+      })()}
 
       {tab === 'qr' && (
         <div className="desk-scroll-page">
@@ -3242,6 +4418,59 @@ export default function App() {
                         ? `已自动汇集本机全部可用地址（共 ${qrBundleMeta.endpointCount} 条通道${qrBundleMeta.hasPublic ? '，含局域网与公网出口' : '，含局域网直连通道'}）并完成加密。手机端扫码后将自动解密并逐个测试连通性，无需手动选择 IP。`
                         : '二维码自动汇集并加密全部本地与公网连接路径，不会明文暴露本机 IP，扫码端将自动解密并逐个测速直连。'}
                   </div>
+
+                  {!generatingQr && qrBundleMeta && (!qrBundleMeta.hasPublic || qrBundleMeta.publicIpAutoFailed) && !qrBundleMeta.manualPublicIp && (
+                    <div
+                      className="origin-hint-box warn"
+                      data-testid="desk-public-ip-fail-prompt"
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}
+                    >
+                      <span>公网 IP 获取失败，当前二维码仅包含局域网地址。是否需要手动设置（支持 IPv4 / IPv6）？</span>
+                      <button
+                        type="button"
+                        className="pill-btn primary"
+                        data-testid="desk-open-manual-ip-btn"
+                        style={{ padding: '5px 12px', fontSize: 12 }}
+                        onClick={() => {
+                          setManualPublicIpInput('');
+                          setShowManualPublicIpModal(true);
+                        }}
+                      >
+                        手动设置
+                      </button>
+                    </div>
+                  )}
+
+                  {!generatingQr && qrBundleMeta?.manualPublicIp && (
+                    <div
+                      className="origin-hint-box"
+                      data-testid="desk-manual-public-ip-active"
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', background: '#ecfdf5', color: '#065f46' }}
+                    >
+                      <span>已手动设置公网 IP：<code>{qrBundleMeta.manualPublicIp}</code></span>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          style={{ padding: '4px 10px', fontSize: 12 }}
+                          onClick={() => {
+                            setManualPublicIpInput(qrBundleMeta.manualPublicIp || '');
+                            setShowManualPublicIpModal(true);
+                          }}
+                        >
+                          修改
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn danger"
+                          style={{ padding: '4px 10px', fontSize: 12 }}
+                          onClick={() => void saveManualPublicIp(true)}
+                        >
+                          清除
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {pairingUrl && (
@@ -3267,6 +4496,17 @@ export default function App() {
                     onClick={() => void generateQr()}
                   >
                     {generatingQr ? '生成中…' : '重新生成二维码'}
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    data-testid="desk-manual-ip-toolbar-btn"
+                    onClick={() => {
+                      setManualPublicIpInput(qrBundleMeta?.manualPublicIp || '');
+                      setShowManualPublicIpModal(true);
+                    }}
+                  >
+                    手动设置公网 IP
                   </button>
                   {pairingUrl && (
                     <button

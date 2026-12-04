@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +14,7 @@ use whoosh_protocol::{
     open_chat_payload, seal_chat_payload, WhooshErrorCode,
 };
 
-use crate::lan_p2p::WhooshCoreNode;
+use crate::lan_p2p::{parse_host_port, WhooshCoreNode};
 use crate::store::{now_millis, sanitize_filename, PeerDevice, WhooshStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,7 +404,7 @@ impl WhooshCoreNode {
         let live_addr = self.live_peers.get(peer_id).and_then(|e| {
             let d = &e.value().device;
             if !d.ip_addr.is_empty() && d.tcp_port > 0 {
-                format!("{}:{}", d.ip_addr, d.tcp_port).parse::<SocketAddr>().ok()
+                parse_host_port(&d.ip_addr, d.tcp_port)
             } else {
                 None
             }
@@ -413,7 +412,7 @@ impl WhooshCoreNode {
         let target_addr = live_addr.or_else(|| {
             let (ip, port) = addr_hint?;
             if !ip.is_empty() && ip != "127.0.0.1" && port > 0 && self.live_peers.contains_key(peer_id) {
-                format!("{ip}:{port}").parse::<SocketAddr>().ok()
+                parse_host_port(ip, port)
             } else {
                 None
             }
@@ -630,7 +629,7 @@ impl WhooshCoreNode {
                 let d = live.value().device.clone();
                 drop(live);
                 if !d.ip_addr.is_empty() && d.tcp_port > 0 {
-                    if let Ok(addr) = format!("{}:{}", d.ip_addr, d.tcp_port).parse::<SocketAddr>() {
+                    if let Some(addr) = parse_host_port(&d.ip_addr, d.tcp_port) {
                         match self
                             .send_chat_attachment_to_addr(
                                 addr,
@@ -909,6 +908,28 @@ impl WhooshCoreNode {
                 updated_at_ms: now_millis(),
             };
             let _ = self.store.upsert_chat_conversation(&conv);
+            if !sender_pid.is_empty() && !remote_ip.is_empty() {
+                let sname = val
+                    .get("sender_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Whoosh Peer")
+                    .to_string();
+                self.record_direct_peer(
+                    whoosh_protocol::LanBeaconPacket {
+                        proto: "whoosh-lan-v1".into(),
+                        peer_id: sender_pid.to_string(),
+                        display_name: sname,
+                        device_type: "desktop".into(),
+                        fingerprint: sender_fp.to_string(),
+                        tcp_port: sender_tcp,
+                        http_port: 0,
+                        dnd_enabled: false,
+                        sent_at_ms: now_millis(),
+                    },
+                    remote_ip,
+                );
+            }
             return;
         }
 
@@ -1013,10 +1034,10 @@ impl WhooshCoreNode {
                     c.unread_count = c.unread_count.saturating_add(1);
                     c.updated_at_ms = now;
                     if chat_type == "direct" {
-                        c.title = display_title;
+                        c.title = display_title.clone();
                         if let Some(m) = c.members.iter_mut().find(|m| m.peer_id == sender_pid) {
                             if !remote_ip.is_empty() {
-                                m.ip_addr = remote_ip;
+                                m.ip_addr = remote_ip.clone();
                             }
                             if sender_tcp > 0 {
                                 m.tcp_port = sender_tcp;
@@ -1038,7 +1059,7 @@ impl WhooshCoreNode {
                             peer_id: sender_pid.to_string(),
                             display_name: display_title.clone(),
                             fingerprint: sender_fp.to_string(),
-                            ip_addr: remote_ip,
+                            ip_addr: remote_ip.clone(),
                             tcp_port: sender_tcp,
                         },
                     ];
@@ -1050,7 +1071,7 @@ impl WhooshCoreNode {
                             .and_then(|v| v.as_str())
                             .filter(|_| chat_type == "group")
                             .map(|s| s.to_string())
-                            .unwrap_or(display_title),
+                            .unwrap_or_else(|| display_title.clone()),
                         members,
                         group_key_b64: String::new(),
                         unread_count: 1,
@@ -1058,6 +1079,27 @@ impl WhooshCoreNode {
                     };
                     let _ = self.store.upsert_chat_conversation(&new_conv);
                 }
+            }
+
+            if !remote_ip.is_empty() || sender_tcp > 0 {
+                self.record_direct_peer(
+                    whoosh_protocol::LanBeaconPacket {
+                        proto: "whoosh-lan-v1".into(),
+                        peer_id: sender_pid.to_string(),
+                        display_name: if sender_name.trim().is_empty() {
+                            display_title
+                        } else {
+                            sender_name.to_string()
+                        },
+                        device_type: "desktop".into(),
+                        fingerprint: sender_fp.to_string(),
+                        tcp_port: sender_tcp,
+                        http_port: 0,
+                        dnd_enabled: false,
+                        sent_at_ms: now,
+                    },
+                    remote_ip,
+                );
             }
 
             let mut attachment = pt.attachment;

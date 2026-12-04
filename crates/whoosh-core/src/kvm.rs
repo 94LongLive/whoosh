@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use uuid::Uuid;
 use whoosh_protocol::WhooshErrorCode;
 
-use crate::lan_p2p::WhooshCoreNode;
+use crate::lan_p2p::{parse_host_port, WhooshCoreNode};
 use crate::store::now_millis;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,7 +181,7 @@ impl WhooshCoreNode {
                 let prev = node.kvm_peer_probes.get(&peer.peer_id).map(|v| v.clone());
                 let addr_opt: Option<SocketAddr> = if peer.tcp_port > 0 && !peer.ip_addr.is_empty()
                 {
-                    format!("{}:{}", peer.ip_addr, peer.tcp_port).parse().ok()
+                    parse_host_port(&peer.ip_addr, peer.tcp_port)
                 } else {
                     None
                 };
@@ -366,14 +366,10 @@ impl WhooshCoreNode {
                 "目标设备当前不在线或已离线".into(),
             ))?;
 
-        let target_addr: SocketAddr = format!("{}:{}", peer.ip_addr, peer.tcp_port)
-            .parse()
-            .map_err(|_| {
-                (
-                    WhooshErrorCode::Hw404DeviceNotFound,
-                    "目标设备地址无效".into(),
-                )
-            })?;
+        let target_addr: SocketAddr = parse_host_port(&peer.ip_addr, peer.tcp_port).ok_or((
+            WhooshErrorCode::Hw404DeviceNotFound,
+            "目标设备地址无效".into(),
+        ))?;
 
         let own_id = self
             .store
@@ -490,14 +486,10 @@ impl WhooshCoreNode {
         };
 
         let controller_addr: SocketAddr =
-            format!("{}:{}", offer.controller_ip, offer.controller_tcp_port)
-                .parse()
-                .map_err(|_| {
-                    (
-                        WhooshErrorCode::Hw404DeviceNotFound,
-                        "主控端网络地址无效".into(),
-                    )
-                })?;
+            parse_host_port(&offer.controller_ip, offer.controller_tcp_port).ok_or((
+                WhooshErrorCode::Hw404DeviceNotFound,
+                "主控端网络地址无效".into(),
+            ))?;
 
         let controlled_udp_port = if accepted {
             self.kvm_udp_port.load(Ordering::Relaxed)
@@ -570,7 +562,7 @@ impl WhooshCoreNode {
 
         if let Some(ref sess) = prev_session {
             if matches!(sess.status.as_str(), "active" | "pending_outgoing") {
-                if let Ok(addr) = format!("{}:{}", sess.peer_ip, sess.peer_tcp_port).parse() {
+                if let Some(addr) = parse_host_port(&sess.peer_ip, sess.peer_tcp_port) {
                     let pkt = serde_json::json!({
                         "packet_kind": "kvm_session_stop",
                         "session_id": sess.session_id,
@@ -580,9 +572,7 @@ impl WhooshCoreNode {
                 }
             }
         } else if let Some(offer) = prev_offer {
-            if let Ok(addr) =
-                format!("{}:{}", offer.controller_ip, offer.controller_tcp_port).parse()
-            {
+            if let Some(addr) = parse_host_port(&offer.controller_ip, offer.controller_tcp_port) {
                 let pkt = serde_json::json!({
                     "packet_kind": "kvm_session_stop",
                     "session_id": offer.session_id,
@@ -850,12 +840,12 @@ impl WhooshCoreNode {
         let addr_opt: Option<SocketAddr> = self
             .live_peers
             .get(peer_id)
-            .and_then(|e| format!("{}:{}", e.device.ip_addr, e.device.tcp_port).parse().ok())
+            .and_then(|e| parse_host_port(&e.device.ip_addr, e.device.tcp_port))
             .or_else(|| {
                 self.kvm_session.lock().ok().and_then(|g| {
                     g.as_ref()
                         .filter(|s| s.peer_id == peer_id)
-                        .and_then(|s| format!("{}:{}", s.peer_ip, s.peer_tcp_port).parse().ok())
+                        .and_then(|s| parse_host_port(&s.peer_ip, s.peer_tcp_port))
                 })
             });
         if let Some(addr) = addr_opt {
@@ -871,12 +861,12 @@ impl WhooshCoreNode {
         let addr_opt: Option<SocketAddr> = self
             .live_peers
             .get(peer_id)
-            .and_then(|e| format!("{}:{}", e.device.ip_addr, e.device.tcp_port).parse().ok())
+            .and_then(|e| parse_host_port(&e.device.ip_addr, e.device.tcp_port))
             .or_else(|| {
                 self.kvm_session.lock().ok().and_then(|g| {
                     g.as_ref()
                         .filter(|s| s.peer_id == peer_id)
-                        .and_then(|s| format!("{}:{}", s.peer_ip, s.peer_tcp_port).parse().ok())
+                        .and_then(|s| parse_host_port(&s.peer_ip, s.peer_tcp_port))
                 })
             });
         if let Some(addr) = addr_opt {
@@ -912,12 +902,12 @@ impl WhooshCoreNode {
         let addr_opt: Option<SocketAddr> = self
             .live_peers
             .get(peer_id)
-            .and_then(|e| format!("{}:{}", e.device.ip_addr, e.device.tcp_port).parse().ok())
+            .and_then(|e| parse_host_port(&e.device.ip_addr, e.device.tcp_port))
             .or_else(|| {
                 self.kvm_session.lock().ok().and_then(|g| {
                     g.as_ref()
                         .filter(|s| s.peer_id == peer_id)
-                        .and_then(|s| format!("{}:{}", s.peer_ip, s.peer_tcp_port).parse().ok())
+                        .and_then(|s| parse_host_port(&s.peer_ip, s.peer_tcp_port))
                 })
             });
         if let Some(addr) = addr_opt {

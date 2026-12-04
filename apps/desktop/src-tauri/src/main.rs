@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
@@ -17,11 +18,20 @@ use tracing_subscriber::EnvFilter;
 use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon as TrayIconImage, TrayIconBuilder};
-use whoosh_core::{WhooshCoreNode, WhooshStore};
+use whoosh_core::{bind_dual_stack_tcp_listener, WhooshCoreNode, WhooshStore};
 use whoosh_hwlink::probe_physical_links;
 use whoosh_kvm::probe_local_kvm_layout;
 use whoosh_signaling::app::{build_app, AppState};
-use wry::WebViewBuilder;
+use wry::{DragDropEvent, WebViewBuilder};
+
+enum DesktopUserEvent {
+    FileDrag {
+        phase: &'static str,
+        paths: Vec<String>,
+        x: i32,
+        y: i32,
+    },
+}
 
 struct DesktopRuntimeState {
     core: Arc<WhooshCoreNode>,
@@ -86,7 +96,7 @@ fn spawn_backend_threads() {
             let store = Arc::new(WhooshStore::open(Some(&db_path)).expect("open desktop SQLite store"));
 
             // Start embedded signaling/transfer server on :8080 if not already bound externally
-            let signaling_listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await;
+            let signaling_listener = bind_dual_stack_tcp_listener(8080);
             let core = match signaling_listener {
                 Ok(listener) => {
                     let node = WhooshCoreNode::start(store.clone(), 8080, 0, true)
@@ -146,7 +156,8 @@ fn main() {
     spawn_backend_threads();
     wait_for_local_ui_server("127.0.0.1:14200", Duration::from_secs(3));
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<DesktopUserEvent>::with_user_event().build();
+    let loop_proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title("whoosh!")
         .with_inner_size(LogicalSize::new(1140.0, 760.0))
@@ -171,12 +182,75 @@ fn main() {
             .ok()
     });
 
+    let file_drag_active = Arc::new(AtomicBool::new(false));
     let _webview = WebViewBuilder::new()
         .with_url("http://127.0.0.1:14200")
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(
             "document.addEventListener('contextmenu', function(e) { e.preventDefault(); }, true);",
         )
+        .with_drag_drop_handler(move |event| match event {
+            DragDropEvent::Enter { paths, position } => {
+                if paths.is_empty() {
+                    file_drag_active.store(false, Ordering::SeqCst);
+                    return false;
+                }
+                file_drag_active.store(true, Ordering::SeqCst);
+                let strs = paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
+                    phase: "enter",
+                    paths: strs,
+                    x: position.0,
+                    y: position.1,
+                });
+                true
+            }
+            DragDropEvent::Over { position } => {
+                if !file_drag_active.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
+                    phase: "over",
+                    paths: Vec::new(),
+                    x: position.0,
+                    y: position.1,
+                });
+                true
+            }
+            DragDropEvent::Drop { paths, position } => {
+                let was_active = file_drag_active.swap(false, Ordering::SeqCst);
+                if paths.is_empty() && !was_active {
+                    return false;
+                }
+                let strs = paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
+                    phase: "drop",
+                    paths: strs,
+                    x: position.0,
+                    y: position.1,
+                });
+                true
+            }
+            DragDropEvent::Leave => {
+                if !file_drag_active.swap(false, Ordering::SeqCst) {
+                    return false;
+                }
+                let _ = loop_proxy.send_event(DesktopUserEvent::FileDrag {
+                    phase: "leave",
+                    paths: Vec::new(),
+                    x: 0,
+                    y: 0,
+                });
+                true
+            }
+            _ => false,
+        })
         .build(&window)
         .expect("build native wry WebView");
 
@@ -400,6 +474,23 @@ fn main() {
         }
 
         match event {
+            Event::UserEvent(DesktopUserEvent::FileDrag {
+                phase,
+                paths,
+                x,
+                y,
+            }) => {
+                let detail = json!({
+                    "phase": phase,
+                    "paths": paths,
+                    "x": x,
+                    "y": y,
+                })
+                .to_string();
+                let _ = webview.evaluate_script(&format!(
+                    "window.dispatchEvent(new CustomEvent('whoosh-file-drag', {{ detail: {detail} }}));"
+                ));
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..

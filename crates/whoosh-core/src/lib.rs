@@ -12,9 +12,10 @@ pub use chat::{ChatAttachment, ChatConversation, ChatMember, ChatMessage, ChatPr
 pub use identity::{default_inbox_dir, real_host_display_name, DeviceIdentity};
 pub use kvm::{is_kvm_eligible_device_type, KvmActiveSession, KvmPeerProbe, KvmSessionOffer};
 pub use lan_p2p::{
-    beacon_from_mdns_properties, build_mdns_properties, derive_tofu_pin, format_speed_label,
-    LanStreamStartOutcome, LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView,
-    WhooshCoreNode, MDNS_SERVICE_TYPE,
+    beacon_from_mdns_properties, bind_dual_stack_tcp_listener, build_mdns_properties,
+    derive_tofu_pin, format_host_port, format_speed_label, normalize_ip_addr, parse_host_port,
+    parse_ip_literal, LanStreamStartOutcome, LiveDiscoveredPeer, OutgoingPairView,
+    PendingTofuOfferView, WhooshCoreNode, MDNS_SERVICE_TYPE,
 };
 pub use store::{
     now_millis, resolve_non_colliding_path, sanitize_filename, DesktopPrefs, PeerDevice,
@@ -1021,5 +1022,224 @@ mod tests {
             .unwrap();
         assert_eq!(session_a2.status, "pending_outgoing");
         assert!(node_b.kvm_pending_incoming.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_host_port_helpers_and_mapped_normalization() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let mapped: IpAddr = "::ffff:192.168.1.25".parse().unwrap();
+        assert_eq!(
+            normalize_ip_addr(mapped),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25))
+        );
+
+        assert_eq!(
+            parse_ip_literal("2408:8207:1800::1"),
+            Some(IpAddr::V6("2408:8207:1800::1".parse::<Ipv6Addr>().unwrap()))
+        );
+        assert_eq!(
+            parse_ip_literal("[2408:8207:1800::1]"),
+            Some(IpAddr::V6("2408:8207:1800::1".parse::<Ipv6Addr>().unwrap()))
+        );
+        assert_eq!(parse_ip_literal("0.0.0.0"), None);
+        assert_eq!(parse_ip_literal("::"), None);
+
+        let v6_sock = parse_host_port("2408:8207:1800::1", 45889).unwrap();
+        assert!(v6_sock.is_ipv6());
+        assert_eq!(v6_sock.port(), 45889);
+        assert_eq!(
+            parse_host_port("[2408:8207:1800::1]", 8080).unwrap(),
+            v6_sock.ip().to_string().parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 8080)).unwrap()
+        );
+        assert_eq!(format_host_port("2408:8207:1800::1", 8080), "[2408:8207:1800::1]:8080");
+        assert_eq!(format_host_port("192.168.1.10", 45889), "192.168.1.10:45889");
+    }
+
+    #[tokio::test]
+    async fn qr_usb_hello_and_incoming_transfer_or_chat_keep_peer_online() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use whoosh_protocol::encrypt_signal_payload;
+
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_qr_online_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let mut p_a = s_a.get_prefs().unwrap();
+        p_a.save_dir = tmp_rx.to_string_lossy().to_string();
+        p_a.lan_discoverable = false;
+        s_a.save_prefs(&p_a).unwrap();
+
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let mut p_b = s_b.get_prefs().unwrap();
+        p_b.lan_discoverable = false;
+        s_b.save_prefs(&p_b).unwrap();
+
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        let id_a = s_a.get_identity().unwrap();
+        let id_b = s_b.get_identity().unwrap();
+
+        // Register QR room key on Node A (32-byte key base64url)
+        let room_id = "roomqr1234567890123456";
+        let secret_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        node_a.qr_room_keys.insert(room_id.into(), secret_key.into());
+        let qr_proof = encrypt_signal_payload(secret_key, id_b.peer_id.as_bytes()).unwrap();
+
+        // Simulate Node B dialing Node A's TCP listener with usb_hello + qr_proof
+        let addr_a: SocketAddr = format!("127.0.0.1:{}", node_a.tcp_port).parse().unwrap();
+        let stream = tokio::net::TcpStream::connect(addr_a).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let hello = serde_json::json!({
+            "packet_kind": "usb_hello",
+            "transport": "lan_quic",
+            "peer_id": id_b.peer_id,
+            "display_name": "Peer B QR",
+            "device_type": "desktop",
+            "fingerprint": id_b.fingerprint,
+            "tcp_port": node_b.tcp_port,
+            "http_port": 0,
+            "lan_ip": "127.0.0.1",
+            "room_id": room_id,
+            "qr_proof": qr_proof,
+        });
+        let mut hello_bytes = serde_json::to_vec(&hello).unwrap();
+        hello_bytes.push(b'\n');
+        w.write_all(&hello_bytes).await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut reader = BufReader::new(r);
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).await.unwrap();
+        let ack: serde_json::Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["packet_kind"], "usb_hello_ack");
+        assert_eq!(ack["qr_verified"], true);
+
+        // Node A must immediately show Node B as online & session-trusted!
+        let peers_on_a = node_a.list_online_peers();
+        let b_on_a = peers_on_a
+            .iter()
+            .find(|p| p.peer_id == id_b.peer_id)
+            .expect("Node A must list QR-connected Node B as online");
+        assert_eq!(b_on_a.trust_level, TrustLevel::VerifiedSession);
+        assert_eq!(b_on_a.tcp_port, node_b.tcp_port);
+
+        // Even if live_peers is cleared while trusted in DB, incoming transfer re-registers B as online on A
+        s_a.upsert_trusted_peer(&PeerDevice {
+            peer_id: id_b.peer_id.clone(),
+            display_name: "Peer B QR".into(),
+            device_type: "desktop".into(),
+            fingerprint: id_b.fingerprint.clone(),
+            transport: TransportKind::LanQuic,
+            trust_level: TrustLevel::TrustedPermanent,
+            network_hint: String::new(),
+            online: false,
+            ip_addr: String::new(),
+            tcp_port: 0,
+            http_port: 0,
+            accent_hex: "#D0F0DC".into(),
+            badge_hex: "#10B981".into(),
+            remark: String::new(),
+            error_message: String::new(),
+        })
+        .unwrap();
+        node_a.live_peers.clear();
+        node_b
+            .send_bytes_to_addr(addr_a, &id_a.peer_id, "Node A", "hello_qr.txt", b"qr-payload")
+            .await
+            .unwrap();
+        assert!(
+            node_a.list_online_peers().iter().any(|p| p.peer_id == id_b.peer_id),
+            "incoming transfer must re-register/keep sender online"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
+
+    #[tokio::test]
+    async fn lan_stream_offer_preserves_started_at_ms_across_chunks() {
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_timing_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let s_a = Arc::new(WhooshStore::open(None).unwrap());
+        let s_b = Arc::new(WhooshStore::open(None).unwrap());
+        let mut p_b = s_b.get_prefs().unwrap();
+        p_b.save_dir = tmp_rx.to_string_lossy().to_string();
+        s_b.save_prefs(&p_b).unwrap();
+
+        let id_a = s_a.get_identity().unwrap();
+        s_b.upsert_trusted_peer(&PeerDevice {
+            peer_id: id_a.peer_id.clone(),
+            display_name: "Tx A".into(),
+            device_type: "desktop".into(),
+            fingerprint: id_a.fingerprint.clone(),
+            transport: TransportKind::LanQuic,
+            trust_level: TrustLevel::TrustedPermanent,
+            network_hint: String::new(),
+            online: true,
+            ip_addr: "127.0.0.1".into(),
+            tcp_port: 0,
+            http_port: 0,
+            accent_hex: "#D0F0DC".into(),
+            badge_hex: "#10B981".into(),
+            remark: String::new(),
+            error_message: String::new(),
+        })
+        .unwrap();
+
+        let node_a = WhooshCoreNode::start(s_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(s_b.clone(), 0, 0, false).await.unwrap();
+        let id_b = s_b.get_identity().unwrap();
+        node_a.record_direct_peer(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: id_b.peer_id.clone(),
+                display_name: "Rx B".into(),
+                device_type: "desktop".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                tcp_port: node_b.tcp_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+
+        let outcome = node_a
+            .start_lan_stream_offer(&id_b.peer_id, vec![("timed.bin".into(), 2048)], false)
+            .await
+            .unwrap();
+        let offer_id = match outcome {
+            LanStreamStartOutcome::Accepted { offer_id, .. } => offer_id,
+            LanStreamStartOutcome::Rejected(_) => panic!("expected accept"),
+        };
+
+        let initial_started = node_a
+            .active_transfer
+            .get(&offer_id)
+            .expect("initial active_transfer entry present immediately")
+            .created_at_ms;
+        assert_eq!(node_a.active_transfer.get(&offer_id).unwrap().direction, "send");
+
+        node_a
+            .write_lan_stream_chunk(&offer_id, 1, &vec![1u8; 1024])
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let after_chunk1 = node_a.active_transfer.get(&offer_id).unwrap().created_at_ms;
+        assert_eq!(after_chunk1, initial_started);
+
+        node_a
+            .write_lan_stream_chunk(&offer_id, 1, &vec![2u8; 1024])
+            .await
+            .unwrap();
+        let after_chunk2 = node_a.active_transfer.get(&offer_id).unwrap().created_at_ms;
+        assert_eq!(after_chunk2, initial_started);
+
+        let done = node_a.finish_lan_stream_offer(&offer_id).await.unwrap();
+        assert_eq!(done.len(), 1);
+        assert!(node_a.active_transfer.get(&offer_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_rx);
     }
 }

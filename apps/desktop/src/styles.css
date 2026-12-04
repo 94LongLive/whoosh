@@ -985,3 +985,72 @@ input, textarea, .selectable-text {
   color: #f8fafc;
   box-shadow: 0 14px 36px rgba(15, 23, 42, 0.28);
 }
+
+.file-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(15, 23, 42, 0.52);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+}
+
+.file-drop-sheet {
+  width: 100%;
+  max-width: 880px;
+  max-height: 84vh;
+  overflow-y: auto;
+  background: rgba(255, 255, 255, 0.96);
+  border-radius: 30px;
+  padding: 28px;
+  box-shadow: 0 28px 70px rgba(15, 23, 42, 0.34);
+  border: 2px dashed rgba(99, 140, 235, 0.45);
+  text-align: center;
+}
+
+.drop-device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 230px));
+  justify-content: center;
+  gap: 16px;
+  margin-top: 20px;
+}
+
+.drop-device-card {
+  background: #ffffff;
+  border-radius: 22px;
+  padding: 18px 14px;
+  border: 2px solid rgba(99, 140, 235, 0.2);
+  box-shadow: 0 10px 26px rgba(30, 36, 56, 0.08);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.drop-device-card.is-hovered {
+  transform: translateY(-4px) scale(1.03);
+  border-color: var(--accent);
+  background: #eff6ff;
+  box-shadow: 0 16px 36px rgba(99, 140, 235, 0.28);
+}
+
+.history-active-card {
+  background: linear-gradient(135deg, #eff6ff 0%, #f5f3ff 100%);
+  border: 1.5px solid rgba(99, 140, 235, 0.32);
+  padding: 12px 14px;
+  border-radius: 18px;
+  margin-bottom: 10px;
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.history-active-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 22px rgba(99, 140, 235, 0.16);
+}

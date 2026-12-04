@@ -22,7 +22,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 use whoosh_core::{
-    format_speed_label, generate_room_id, is_valid_room_id, now_millis, resolve_non_colliding_path,
+    format_host_port, format_speed_label, generate_room_id, is_valid_room_id, normalize_ip_addr,
+    now_millis, parse_host_port, parse_ip_literal, resolve_non_colliding_path,
     LanStreamStartOutcome, TransferRecord, WhooshCoreNode,
 };
 use whoosh_hwlink::{
@@ -174,8 +175,7 @@ impl AppState {
                 if let Some((_, mut old)) = guard.take() {
                     old.shutdown();
                 }
-                if let Ok(target_udp_addr) =
-                    format!("{}:{}", sess.peer_ip, sess.peer_udp_port).parse()
+                if let Some(target_udp_addr) = parse_host_port(&sess.peer_ip, sess.peer_udp_port)
                 {
                     let (rw, rh) = self
                         .core
@@ -546,6 +546,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/ipc/transfer.stream.finish", post(transfer_stream_finish_handler))
         .route("/ipc/transfer.stream.abort", post(transfer_stream_abort_handler))
+        .route("/ipc/transfer.send_paths", post(transfer_send_paths_handler))
         .route("/ipc/transfer.answer", post(transfer_answer_handler))
         .route(
             "/ipc/webrtc.save_received",
@@ -553,6 +554,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/ipc/native.reveal_path", post(native_reveal_path_handler))
         .route("/ipc/native.open_path", post(native_open_path_handler))
+        .route("/ipc/native.stat_paths", post(native_stat_paths_handler))
+        .route("/ipc/native.read_path_chunk", post(native_read_path_chunk_handler))
         .route(
             "/ipc/mobile/floating_island.configure",
             post(floating_island_handler),
@@ -574,7 +577,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             put(web_net_config_handler).post(web_net_config_handler),
         )
         .route("/network/addresses", get(network_addresses_handler))
-        .route("/network/public_ip", get(network_public_ip_handler))
+        .route(
+            "/network/public_ip",
+            get(network_public_ip_handler).post(network_set_public_ip_handler),
+        )
         .route("/network/qr_bundle", post(network_qr_bundle_handler))
         .route("/__whoosh_stream/status", get(stream_status_handler));
 
@@ -770,8 +776,11 @@ async fn announce_peer_handler(
     let ip = body
         .get("ip_addr")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| connect_info.map(|c| c.0.ip().to_string()))
+        .and_then(|s| parse_ip_literal(s).map(|ip| ip.to_string()).or_else(|| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }))
+        .or_else(|| connect_info.map(|c| normalize_ip_addr(c.0.ip()).to_string()))
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let tcp_port = body.get("tcp_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
     let http_port = body.get("http_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
@@ -785,24 +794,41 @@ async fn announce_peer_handler(
         .and_then(|v| v.as_str())
         .unwrap_or("sha256:local")
         .to_string();
+    let room_id = body.get("room_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let qr_proof = body.get("qr_proof").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let qr_verified = !room_id.is_empty()
+        && !qr_proof.is_empty()
+        && state
+            .core
+            .qr_room_keys
+            .get(room_id)
+            .and_then(|secret| decrypt_signal_payload(secret.value(), qr_proof).ok())
+            .map(|pt| pt == peer_id.as_bytes())
+            .unwrap_or(false);
 
-    state.core.record_beacon(
-        LanBeaconPacket {
-            proto: "whoosh-lan-v1".into(),
-            peer_id: peer_id.to_string(),
-            display_name: display_name.to_string(),
-            device_type,
-            fingerprint,
-            tcp_port,
-            http_port,
-            dnd_enabled: false,
-            sent_at_ms: now_millis(),
-        },
-        ip,
-    );
+    let pkt = LanBeaconPacket {
+        proto: "whoosh-lan-v1".into(),
+        peer_id: peer_id.to_string(),
+        display_name: display_name.to_string(),
+        device_type,
+        fingerprint: fingerprint.clone(),
+        tcp_port,
+        http_port,
+        dnd_enabled: false,
+        sent_at_ms: now_millis(),
+    };
+    if qr_verified {
+        state.core.record_direct_peer(pkt, ip);
+        state
+            .core
+            .set_peer_session_trusted(peer_id, display_name, &fingerprint);
+    } else {
+        state.core.record_beacon(pkt, ip);
+    }
 
     Json(ApiResponse::ok(json!({
         "announced": true,
+        "qr_verified": qr_verified,
         "online_peers": state.core.list_online_peers()
     })))
     .into_response()
@@ -876,7 +902,13 @@ async fn list_peers_handler(State(state): State<Arc<AppState>>) -> Response {
         "island_sync_status": "本地传输节点与系统通道就绪",
         "live_transfer_target": active_tx
             .as_ref()
-            .map(|t| format!("正在接收来自 {} · {}%", t.peer_name, t.progress_pct))
+            .map(|t| {
+                if t.direction == "send" {
+                    format!("正在发送至 {} · {}%", t.peer_name, t.progress_pct)
+                } else {
+                    format!("正在接收来自 {} · {}%", t.peer_name, t.progress_pct)
+                }
+            })
             .unwrap_or_default(),
         "live_transfer_file_summary": first_tx
             .map(|t| format!("{} · {}", t.file_name, t.speed_label))
@@ -896,22 +928,33 @@ async fn desk_transfer_history_handler(State(state): State<Arc<AppState>>) -> Re
         Ok(list) => list,
         Err(e) => return api_error(e, "读取传输流水失败"),
     };
-    let active_rx = state
+    let mut active_transfers: Vec<TransferRecord> = state
         .core
         .active_transfer
         .iter()
-        .find(|e| e.value().direction == "receive")
-        .map(|e| e.value().clone());
+        .map(|e| e.value().clone())
+        .collect();
+    active_transfers.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    let active_rx = active_transfers
+        .iter()
+        .find(|t| t.direction == "receive")
+        .cloned();
+    let active_tx = active_transfers
+        .iter()
+        .find(|t| t.direction == "send")
+        .cloned();
     let active = active_rx
         .clone()
-        .or_else(|| state.core.active_transfer.iter().next().map(|e| e.value().clone()))
+        .or_else(|| active_tx.clone())
         .or_else(|| transfers.first().cloned());
 
     let prefs = state.core.store.get_prefs().ok();
     Json(ApiResponse::ok(json!({
         "items": transfers,
         "transfers": transfers,
+        "active_transfers": active_transfers,
         "active_receive": active_rx,
+        "active_send": active_tx,
         "encrypt_file_transfer": prefs.map(|p| p.encrypt_file_transfer).unwrap_or(true),
         "system_alerts": state.core.list_system_alerts(),
         "desk_live_speed": active
@@ -1025,6 +1068,7 @@ async fn handshake_control_stream<R, W>(
     mut write_half: W,
     pull_target: SocketAddr,
     transport_kind: &str,
+    qr_auth: Option<(String, String)>,
 ) -> Option<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -1045,7 +1089,7 @@ where
         .unwrap_or(5179);
     let (default_lan_ip, _) = detect_network_candidates(web_port);
 
-    let hello = json!({
+    let mut hello = json!({
         "packet_kind": "usb_hello",
         "transport": transport_kind,
         "peer_id": own_id.peer_id,
@@ -1056,6 +1100,10 @@ where
         "http_port": state.core.http_port,
         "lan_ip": default_lan_ip,
     });
+    if let Some((rid, proof)) = qr_auth {
+        hello["room_id"] = Value::String(rid);
+        hello["qr_proof"] = Value::String(proof);
+    }
     let mut hello_line = serde_json::to_string(&hello).ok()?;
     hello_line.push('\n');
     if write_half.write_all(hello_line.as_bytes()).await.is_err()
@@ -1110,7 +1158,7 @@ where
     } else {
         state
             .core
-            .record_direct_peer(beacon_pkt, pull_target.ip().to_string());
+            .record_direct_peer(beacon_pkt, normalize_ip_addr(pull_target.ip()).to_string());
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -1304,6 +1352,7 @@ async fn bridge_ios_usbmux_device(state: Arc<AppState>, device_id: u32, serial: 
         write_half,
         pull_target,
         "usb_direct",
+        None,
     )
     .await;
     if peer_id.is_none() {
@@ -1363,6 +1412,7 @@ async fn run_usb_bridge_pass(state: &Arc<AppState>) -> usize {
                     w,
                     pull_target,
                     "usb_direct",
+                    None,
                 )
                 .await
                 .is_some()
@@ -1924,7 +1974,18 @@ fn parse_direct_peer_url(
         .unwrap_or((without_scheme, ""));
     let (authority_and_path, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
     let authority = authority_and_path.split('/').next().unwrap_or("");
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        if let Some((ip_part, rest)) = after_bracket.split_once(']') {
+            let parsed_port = rest
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(0);
+            (ip_part.to_string(), parsed_port)
+        } else {
+            (authority.to_string(), 0)
+        }
+    } else if authority.matches(':').count() == 1 {
+        let (h, p) = authority.split_once(':').unwrap();
         let parsed_port = p.parse::<u16>().unwrap_or(0);
         (h.to_string(), parsed_port)
     } else {
@@ -1952,37 +2013,52 @@ fn prioritize_candidate_ips(
     let local_octets = local_lan.map(|ip| ip.octets());
     for (idx, raw) in ips.iter().enumerate() {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+        let Some(parsed) = parse_ip_literal(trimmed) else {
+            continue;
+        };
+        let canonical = parsed.to_string();
+        if !seen.insert(canonical.clone()) {
             continue;
         }
-        let score = if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
-            if v4.is_loopback() {
-                3
-            } else if v4.is_private() {
-                if let Some(lo) = local_octets {
-                    let vo = v4.octets();
-                    if lo[0] == vo[0] && lo[1] == vo[1] && lo[2] == vo[2] {
-                        0
+        let score = match parsed {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_loopback() {
+                    3
+                } else if v4.is_private() {
+                    if let Some(lo) = local_octets {
+                        let vo = v4.octets();
+                        if lo[0] == vo[0] && lo[1] == vo[1] && lo[2] == vo[2] {
+                            0
+                        } else {
+                            1
+                        }
                     } else {
                         1
                     }
                 } else {
-                    1
+                    2
                 }
-            } else {
-                2
             }
-        } else {
-            4
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() {
+                    3
+                } else if (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                {
+                    1
+                } else {
+                    2
+                }
+            }
         };
-        scored.push((score, idx, trimmed.to_string()));
+        scored.push((score, idx, canonical));
     }
     scored.sort_by_key(|(s, idx, _)| (*s, *idx));
     scored.into_iter().map(|(_, _, ip)| ip).collect()
 }
 
 async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
-    let Ok(target_addr) = format!("{host}:{http_port}").parse::<SocketAddr>() else {
+    let Some(target_addr) = parse_host_port(host, http_port) else {
         return false;
     };
     let Ok(Ok(mut stream)) = tokio::time::timeout(
@@ -1993,7 +2069,8 @@ async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
     else {
         return false;
     };
-    let req = format!("GET /v1/health HTTP/1.1\r\nHost: {host}:{http_port}\r\nConnection: close\r\n\r\n");
+    let host_hdr = format_host_port(host, http_port);
+    let req = format!("GET /v1/health HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
     if tokio::time::timeout(Duration::from_millis(500), stream.write_all(req.as_bytes()))
         .await
         .is_err()
@@ -2023,6 +2100,62 @@ async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
     serde_json::from_str::<Value>(body.trim())
         .map(|v| v.get("success").and_then(|s| s.as_bool()) == Some(true))
         .unwrap_or(false)
+}
+
+async fn announce_self_to_remote_http(
+    state: &Arc<AppState>,
+    host: &str,
+    http_port: u16,
+    room_id: &str,
+    qr_proof: Option<&str>,
+) {
+    let Some(target_addr) = parse_host_port(host, http_port) else {
+        return;
+    };
+    let Ok(own_id) = state.core.store.get_identity() else {
+        return;
+    };
+    let own_name = state
+        .core
+        .store
+        .get_prefs()
+        .map(|p| p.device_name)
+        .unwrap_or_else(|_| "Whoosh Desktop".into());
+    let web_port = std::env::var("WHOOSH_WEB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(5179);
+    let (default_lan_ip, _) = detect_network_candidates(web_port);
+    let mut payload = json!({
+        "peer_id": own_id.peer_id,
+        "display_name": own_name,
+        "device_type": "desktop",
+        "fingerprint": own_id.fingerprint,
+        "tcp_port": state.core.tcp_port,
+        "http_port": state.core.http_port,
+        "ip_addr": default_lan_ip,
+    });
+    if !room_id.is_empty() {
+        payload["room_id"] = Value::String(room_id.to_string());
+    }
+    if let Some(proof) = qr_proof {
+        payload["qr_proof"] = Value::String(proof.to_string());
+    }
+    let body = payload.to_string();
+    let host_hdr = format_host_port(host, http_port);
+    let req = format!(
+        "POST /v1/ipc/discovery.announce HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    if let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_millis(900),
+        tokio::net::TcpStream::connect(target_addr),
+    )
+    .await
+    {
+        let _ = tokio::time::timeout(Duration::from_millis(600), stream.write_all(req.as_bytes())).await;
+    }
 }
 
 async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -2104,8 +2237,15 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                         bundle.dt.clone()
                     };
 
+                    let qr_proof = state
+                        .core
+                        .store
+                        .get_identity()
+                        .ok()
+                        .and_then(|id| encrypt_signal_payload(secret_key, id.peer_id.as_bytes()).ok());
+
                     if bundle.t > 0 {
-                        let Ok(target_addr) = format!("{ip}:{}", bundle.t).parse::<SocketAddr>() else {
+                        let Some(target_addr) = parse_host_port(ip, bundle.t) else {
                             continue;
                         };
                         let Ok(Ok(stream)) = tokio::time::timeout(
@@ -2116,7 +2256,7 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                         else {
                             continue;
                         };
-                        let rev_key = format!("revlan:{ip}:{}", bundle.t);
+                        let rev_key = format!("revlan:{}", format_host_port(ip, bundle.t));
                         let already_connected = state.usb_bridge_proxies.contains_key(&rev_key);
                         if !already_connected {
                             state.usb_bridge_proxies.insert(rev_key.clone(), ip.clone());
@@ -2130,6 +2270,7 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                                     w,
                                     target_addr,
                                     "lan_quic",
+                                    qr_proof.clone().map(|p| (room_id.clone(), p)),
                                 ),
                             )
                             .await
@@ -2142,6 +2283,8 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                             if !bundle.p.is_empty() && hs_peer_id != bundle.p {
                                 // Still record peer metadata below for bundle peer_id if needed
                             }
+                        } else if bundle.h > 0 {
+                            announce_self_to_remote_http(&state, ip, bundle.h, &room_id, qr_proof.as_deref()).await;
                         }
 
                         state.core.record_direct_peer(
@@ -2150,7 +2293,7 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                                 peer_id: peer_id.clone(),
                                 display_name: display_name.clone(),
                                 device_type,
-                                fingerprint,
+                                fingerprint: fingerprint.clone(),
                                 tcp_port: bundle.t,
                                 http_port: bundle.h,
                                 dnd_enabled: false,
@@ -2158,6 +2301,9 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                             },
                             ip.clone(),
                         );
+                        state
+                            .core
+                            .set_peer_session_trusted(&peer_id, &display_name, &fingerprint);
 
                         return Json(ApiResponse::ok(json!({
                             "room_id": room_id,
@@ -2176,13 +2322,14 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                     }
 
                     if bundle.h > 0 && verify_http_health_endpoint(ip, bundle.h).await {
+                        announce_self_to_remote_http(&state, ip, bundle.h, &room_id, qr_proof.as_deref()).await;
                         state.core.record_direct_peer(
                             LanBeaconPacket {
                                 proto: "whoosh-lan-v1".into(),
                                 peer_id: peer_id.clone(),
                                 display_name: display_name.clone(),
                                 device_type,
-                                fingerprint,
+                                fingerprint: fingerprint.clone(),
                                 tcp_port: bundle.t,
                                 http_port: bundle.h,
                                 dnd_enabled: false,
@@ -2190,6 +2337,9 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                             },
                             ip.clone(),
                         );
+                        state
+                            .core
+                            .set_peer_session_trusted(&peer_id, &display_name, &fingerprint);
                         return Json(ApiResponse::ok(json!({
                             "room_id": room_id,
                             "connected": true,
@@ -2262,8 +2412,8 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
             });
         }
         if !host.is_empty() && tcp_port > 0 {
-            if let Ok(target_addr) = format!("{host}:{tcp_port}").parse::<SocketAddr>() {
-                let rev_key = format!("revlan:{host}:{tcp_port}");
+            if let Some(target_addr) = parse_host_port(&host, tcp_port) {
+                let rev_key = format!("revlan:{}", format_host_port(&host, tcp_port));
                 if !state.usb_bridge_proxies.contains_key(&rev_key) {
                     let st = state.clone();
                     tokio::spawn(async move {
@@ -2284,6 +2434,7 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                             w,
                             target_addr,
                             "lan_quic",
+                            None,
                         )
                         .await
                         .is_none()
@@ -2671,10 +2822,12 @@ async fn transfer_offer_handler(State(state): State<Arc<AppState>>, bytes: Bytes
         );
     };
 
-    let target_addr: SocketAddr = format!("{}:{}", peer.ip_addr, peer.tcp_port)
-        .parse()
-        .map_err(|_| WhooshErrorCode::Trn408IceTimeout)
-        .unwrap();
+    let Some(target_addr) = parse_host_port(&peer.ip_addr, peer.tcp_port) else {
+        return api_error(
+            WhooshErrorCode::Trn408IceTimeout,
+            format!("目标设备 {} 地址无效或端口未就绪", peer.display_name),
+        );
+    };
 
     if !batch_files.is_empty() {
         return match state
@@ -2869,6 +3022,131 @@ async fn transfer_stream_abort_handler(
     Json(ApiResponse::ok(json!({ "aborted": true }))).into_response()
 }
 
+async fn transfer_send_paths_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_optional_json(&bytes);
+    let target_peer = body
+        .get("target_peer_id")
+        .or_else(|| body.get("target_peer"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let paths: Vec<std::path::PathBuf> = body
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if target_peer.is_empty() || paths.is_empty() {
+        return api_error(
+            WhooshErrorCode::Sig400InvalidRoomFormat,
+            "缺少目标设备或有效文件路径",
+        );
+    }
+
+    match state.core.send_paths_to_peer(target_peer, paths).await {
+        Ok(transfers) => {
+            let accepted = !transfers.is_empty()
+                && !transfers
+                    .iter()
+                    .all(|t| t.status == TransferStatus::Rejected);
+            Json(ApiResponse::ok(json!({
+                "accepted": accepted,
+                "transfers": transfers,
+                "transfer": transfers.first(),
+            })))
+            .into_response()
+        }
+        Err(WhooshErrorCode::Sec409EncryptionMismatch) => api_error(
+            WhooshErrorCode::Sec409EncryptionMismatch,
+            "文件加密状态不一致：发送方与接收方需同时开启（或同时关闭）文件发送加密，请检查双方设置",
+        ),
+        Err(WhooshErrorCode::Hw404DeviceNotFound) => api_error(
+            WhooshErrorCode::Hw404DeviceNotFound,
+            format!("目标设备 {target_peer} 当前不在线或未接入同一网络"),
+        ),
+        Err(err) => api_error(err, "发送文件失败"),
+    }
+}
+
+async fn native_stat_paths_handler(bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let paths = body
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut items = Vec::with_capacity(paths.len());
+    for v in paths {
+        let Some(p_str) = v.as_str() else {
+            continue;
+        };
+        let p = Path::new(p_str);
+        if let Ok(meta) = tokio::fs::metadata(p).await {
+            if meta.is_file() {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_string();
+                items.push(json!({
+                    "path": p_str,
+                    "name": name,
+                    "size": meta.len(),
+                    "is_dir": false,
+                }));
+            }
+        }
+    }
+    Json(ApiResponse::ok(json!({ "files": items }))).into_response()
+}
+
+async fn native_read_path_chunk_handler(bytes: Bytes) -> Response {
+    use tokio::io::AsyncSeekExt;
+    let body = parse_optional_json(&bytes);
+    let path_str = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    let length = (body
+        .get("length")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(262_144) as usize)
+        .min(4 * 1024 * 1024);
+    if path_str.is_empty() {
+        return api_error(WhooshErrorCode::Sig400InvalidRoomFormat, "缺少文件路径");
+    }
+    let Ok(mut file) = tokio::fs::File::open(path_str).await else {
+        return api_error(WhooshErrorCode::Hw404DeviceNotFound, "无法读取本地文件");
+    };
+    if offset > 0 && file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+        return api_error(WhooshErrorCode::Dsk500IoFailure, "文件偏移定位失败");
+    }
+    let mut buf = vec![0u8; length];
+    let mut read_total = 0usize;
+    while read_total < length {
+        match file.read(&mut buf[read_total..]).await {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(_) => return api_error(WhooshErrorCode::Dsk500IoFailure, "读取本地文件分片失败"),
+        }
+    }
+    buf.truncate(read_total);
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        buf,
+    )
+        .into_response()
+}
+
 async fn transfer_answer_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     respond_offer_handler(State(state), bytes).await
 }
@@ -3012,7 +3290,7 @@ async fn clipboard_send_handler(State(state): State<Arc<AppState>>, bytes: Bytes
         .iter()
         .find(|p| p.peer_id == target || p.display_name == target)
     {
-        if let Ok(addr) = format!("{}:{}", peer.ip_addr, peer.tcp_port).parse::<SocketAddr>() {
+        if let Some(addr) = parse_host_port(&peer.ip_addr, peer.tcp_port) {
             let fname = "clipboard_snippet.txt";
             if let Ok(rec) = state
                 .core
@@ -3595,6 +3873,43 @@ async fn network_public_ip_handler(State(state): State<Arc<AppState>>) -> Respon
     }
 }
 
+async fn network_set_public_ip_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_optional_json(&bytes);
+    let raw = body
+        .get("public_ip")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        let _ = state
+            .core
+            .store
+            .put_kv_json("manual_public_ip", &String::new());
+        return Json(ApiResponse::ok(json!({
+            "public_ip": null,
+            "manual_public_ip": null,
+            "cleared": true
+        })))
+        .into_response();
+    }
+    let Some(parsed_ip) = parse_ip_literal(raw) else {
+        return api_error(
+            WhooshErrorCode::Sig400InvalidRoomFormat,
+            "请输入有效的 IPv4 或 IPv6 公网地址",
+        );
+    };
+    let canonical = parsed_ip.to_string();
+    if let Err(err) = state.core.store.put_kv_json("manual_public_ip", &canonical) {
+        return api_error(err, "保存手动公网 IP 失败");
+    }
+    Json(ApiResponse::ok(json!({
+        "public_ip": canonical,
+        "manual_public_ip": canonical,
+        "ip_version": if parsed_ip.is_ipv6() { 6 } else { 4 }
+    })))
+    .into_response()
+}
+
 async fn network_qr_bundle_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     let body = parse_optional_json(&bytes);
     let requested_room = body
@@ -3624,6 +3939,38 @@ async fn network_qr_bundle_handler(State(state): State<Arc<AppState>>, bytes: By
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
+    if let Some(custom_val) = body.get("custom_public_ip").and_then(|v| v.as_str()) {
+        let trimmed = custom_val.trim();
+        if trimmed.is_empty() {
+            let _ = state
+                .core
+                .store
+                .put_kv_json("manual_public_ip", &String::new());
+        } else if let Some(ip) = parse_ip_literal(trimmed) {
+            let _ = state
+                .core
+                .store
+                .put_kv_json("manual_public_ip", &ip.to_string());
+        } else {
+            return api_error(
+                WhooshErrorCode::Sig400InvalidRoomFormat,
+                "手动设置的公网地址无效，请输入合法的 IPv4 或 IPv6",
+            );
+        }
+    }
+    let manual_public_ip = state
+        .core
+        .store
+        .get_kv_json::<String>("manual_public_ip")
+        .ok()
+        .flatten()
+        .and_then(|s| parse_ip_literal(&s).map(|ip| ip.to_string()));
+
+    state
+        .core
+        .qr_room_keys
+        .insert(room_id.clone(), secret_key.clone());
+
     let web_port = std::env::var("WHOOSH_WEB_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
@@ -3649,6 +3996,7 @@ async fn network_qr_bundle_handler(State(state): State<Arc<AppState>>, bytes: By
     let has_lan = !ips.is_empty();
 
     let mut has_public = false;
+    let mut auto_public_ok = false;
     let mut public_source = String::new();
     if include_public {
         if let Ok(Some((pub_ip, src))) = tokio::time::timeout(
@@ -3659,10 +4007,22 @@ async fn network_qr_bundle_handler(State(state): State<Arc<AppState>>, bytes: By
         {
             let pub_str = pub_ip.to_string();
             has_public = true;
+            auto_public_ok = true;
             public_source = src;
             if seen.insert(pub_str.clone()) {
                 ips.push(pub_str);
             }
+        }
+    }
+    if let Some(ref manual_ip) = manual_public_ip {
+        has_public = true;
+        public_source = if auto_public_ok {
+            format!("{public_source} + 手动设置")
+        } else {
+            "手动设置".to_string()
+        };
+        if seen.insert(manual_ip.clone()) {
+            ips.push(manual_ip.clone());
         }
     }
 
@@ -3709,6 +4069,8 @@ async fn network_qr_bundle_handler(State(state): State<Arc<AppState>>, bytes: By
         "endpoint_count": bundle.ips.len(),
         "has_lan": has_lan,
         "has_public": has_public,
+        "public_ip_auto_failed": include_public && !auto_public_ok,
+        "manual_public_ip": manual_public_ip,
         "public_source": public_source
     })))
     .into_response()
@@ -4612,5 +4974,100 @@ mod tests {
         let peers = l_json["data"]["peers"].as_array().unwrap();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0]["peer_id"], "peer_qr_invited");
+    }
+
+    #[tokio::test]
+    async fn manual_public_ipv6_updates_qr_bundle_and_end_to_end_qr_join_registers_on_both_peers() {
+        let store_a = Arc::new(whoosh_core::WhooshStore::open(None).unwrap());
+        let store_b = Arc::new(whoosh_core::WhooshStore::open(None).unwrap());
+        let node_a = WhooshCoreNode::start(store_a.clone(), 0, 0, false).await.unwrap();
+        let node_b = WhooshCoreNode::start(store_b.clone(), 0, 0, false).await.unwrap();
+        let id_b = store_b.get_identity().unwrap();
+        let app_a = build_app(AppState::new(node_a.clone()));
+        let app_b = build_app(AppState::new(node_b.clone()));
+
+        // 1. Invalid IP fails validation cleanly
+        let bad_ip = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/network/public_ip")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "public_ip": "not_an_ip" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ip.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Manual IPv6 configuration persists & appears inside QR bundle
+        let set_v6 = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/network/public_ip")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "public_ip": "[2408:8207:1800::88]" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_v6.status(), StatusCode::OK);
+        let v6_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(set_v6.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v6_json["data"]["manual_public_ip"], "2408:8207:1800::88");
+        assert_eq!(v6_json["data"]["ip_version"], 6);
+
+        let qr_res = app_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/network/qr_bundle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "include_public": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qr_res.status(), StatusCode::OK);
+        let qr_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(qr_res.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(qr_json["data"]["has_public"], true);
+        assert_eq!(qr_json["data"]["manual_public_ip"], "2408:8207:1800::88");
+        let pairing_url = qr_json["data"]["pairing_url"].as_str().unwrap().to_string();
+        let secret_key = qr_json["data"]["secret_key"].as_str().unwrap();
+        let ep = qr_json["data"]["ep"].as_str().unwrap();
+        let decrypted: QrEndpointBundle =
+            serde_json::from_slice(&decrypt_signal_payload(secret_key, ep).unwrap()).unwrap();
+        assert!(decrypted.ips.iter().any(|ip| ip == "2408:8207:1800::88"));
+
+        // 3. Node B joins Node A's encrypted QR pairing_url -> Node A must list Node B online immediately
+        let join_res = app_b
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_scan_or_join_room")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "url": pairing_url }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(join_res.status(), StatusCode::OK);
+
+        let list_a = app_a
+            .clone()
+            .oneshot(Request::get("/v1/ipc/discovery.list_peers").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let list_a_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_a.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        let peers_on_a = list_a_json["data"]["peers"].as_array().unwrap();
+        assert!(
+            peers_on_a.iter().any(|p| p["peer_id"] == id_b.peer_id),
+            "Device A must show Device B online right after B joins A's QR link"
+        );
     }
 }
