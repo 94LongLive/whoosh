@@ -43,6 +43,16 @@ pub struct IncomingClipboardView {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhooshProbePeerInfo {
+    pub peer_id: String,
+    pub display_name: String,
+    pub device_type: String,
+    pub fingerprint: String,
+    pub tcp_port: u16,
+    pub http_port: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopIncomingAlert {
     pub title: String,
@@ -635,12 +645,30 @@ impl WhooshCoreNode {
             loop {
                 match rx_sock.recv_from(&mut buf).await {
                     Ok((len, src_addr)) => {
-                        if !rx_node.is_lan_discoverable() {
-                            continue;
-                        }
                         if let Ok(pkt) = serde_json::from_slice::<LanBeaconPacket>(&buf[..len]) {
                             if pkt.proto == "whoosh-lan-v1" && pkt.peer_id != own_id {
-                                rx_node.record_beacon(pkt, normalize_ip_addr(src_addr.ip()).to_string());
+                                let is_known = rx_node.known_direct_peers.contains_key(&pkt.peer_id);
+                                if !rx_node.is_lan_discoverable() && !is_known {
+                                    continue;
+                                }
+                                let peer_id = pkt.peer_id.clone();
+                                let peer_port = pkt.tcp_port;
+                                let src_ip = normalize_ip_addr(src_addr.ip()).to_string();
+                                rx_node.record_beacon(pkt, src_ip.clone());
+                                if is_known
+                                    && peer_port > 0
+                                    && !rx_node.usb_tx_channels.contains_key(&peer_id)
+                                {
+                                    if let Some(addr) = parse_host_port(&src_ip, peer_port) {
+                                        let node_c = rx_node.clone();
+                                        let pid_c = peer_id;
+                                        tokio::spawn(async move {
+                                            let _ = node_c
+                                                .establish_outbound_lan_control_stream(addr, pid_c)
+                                                .await;
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -706,7 +734,7 @@ impl WhooshCoreNode {
     }
 
     pub fn record_beacon(&self, pkt: LanBeaconPacket, ip_addr: String) {
-        if !self.is_lan_discoverable() {
+        if !self.is_lan_discoverable() && !self.known_direct_peers.contains_key(&pkt.peer_id) {
             return;
         }
         self.insert_peer_internal(pkt, ip_addr, false, TransportKind::LanQuic, false);
@@ -1244,10 +1272,15 @@ impl WhooshCoreNode {
         if let Some(kind) = val.get("packet_kind").and_then(|v| v.as_str()) {
             if kind == "whoosh_probe_ping" {
                 let own_id = self.store.get_identity().ok();
+                let own_prefs = self.store.get_prefs().ok();
                 let pong = serde_json::json!({
                     "packet_kind": "whoosh_probe_pong",
                     "peer_id": own_id.as_ref().map(|i| i.peer_id.as_str()).unwrap_or(""),
+                    "display_name": own_prefs.as_ref().map(|p| p.device_name.as_str()).unwrap_or(""),
+                    "device_type": "desktop",
+                    "fingerprint": own_id.as_ref().map(|i| i.fingerprint.as_str()).unwrap_or(""),
                     "tcp_port": self.tcp_port,
+                    "http_port": self.http_port,
                 });
                 let mut pong_line = serde_json::to_vec(&pong).unwrap_or_default();
                 pong_line.push(b'\n');
@@ -1374,6 +1407,8 @@ impl WhooshCoreNode {
                 write_half.flush().await?;
 
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let tx_pong = tx.clone();
+                let tx_cleanup = tx.clone();
                 self.usb_tx_channels.insert(peer_id.clone(), tx);
 
                 loop {
@@ -1392,12 +1427,25 @@ impl WhooshCoreNode {
                                             if let Some(mut entry) = self.live_peers.get_mut(&peer_id) {
                                                 entry.last_seen = Instant::now();
                                             }
+                                            let _ = tx_pong.send("{\"packet_kind\":\"usb_pong\"}\n".to_string());
+                                        } else if inner_kind == "usb_pong" {
+                                            if let Some(mut entry) = self.live_peers.get_mut(&peer_id) {
+                                                entry.last_seen = Instant::now();
+                                            }
                                         } else if inner_kind == "usb_bye" {
                                             break;
                                         } else if matches!(inner_kind, "chat_msg" | "chat_group_invite" | "chat_read_ack" | "chat_seen_ack") {
                                             self.handle_incoming_chat_packet(inner_val, peer_ip.clone());
                                         } else if inner_kind == "clipboard_push" {
                                             self.handle_incoming_clipboard_packet(inner_val, peer_ip.clone());
+                                        } else if inner_kind == "usb_pull_request" {
+                                            let pull_id = inner_val
+                                                .get("pull_id")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let fb = parse_host_port(&peer_ip, peer_tcp_port);
+                                            self.spawn_reverse_pull_stream(&peer_id, pull_id, fb);
                                         }
                                     }
                                 }
@@ -1417,26 +1465,31 @@ impl WhooshCoreNode {
                     }
                 }
 
-                self.usb_tx_channels.remove(&peer_id);
-                if transport_kind == "usb_direct" {
-                    if self
+                let was_current = self
+                    .usb_tx_channels
+                    .remove_if(&peer_id, |_, cur| cur.same_channel(&tx_cleanup))
+                    .is_some();
+                if was_current {
+                    if transport_kind == "usb_direct" {
+                        if self
+                            .live_peers
+                            .get(&peer_id)
+                            .map(|e| e.device.transport == TransportKind::UsbDirect)
+                            .unwrap_or(false)
+                        {
+                            self.live_peers.remove(&peer_id);
+                        }
+                    } else if let Some(addr) = self
                         .live_peers
                         .get(&peer_id)
-                        .map(|e| e.device.transport == TransportKind::UsbDirect)
-                        .unwrap_or(false)
+                        .and_then(|e| parse_host_port(&e.device.ip_addr, e.device.tcp_port))
                     {
-                        self.live_peers.remove(&peer_id);
-                    }
-                } else if let Some(addr) = self
-                    .live_peers
-                    .get(&peer_id)
-                    .and_then(|e| parse_host_port(&e.device.ip_addr, e.device.tcp_port))
-                {
-                    if Self::probe_whoosh_peer_addr(addr, Duration::from_millis(800))
-                        .await
-                        .is_none()
-                    {
-                        self.live_peers.remove(&peer_id);
+                        if Self::probe_whoosh_peer_addr(addr, Duration::from_millis(800))
+                            .await
+                            .is_none()
+                        {
+                            self.live_peers.remove(&peer_id);
+                        }
                     }
                 }
                 return Ok(());
@@ -2273,10 +2326,10 @@ impl WhooshCoreNode {
         .await
     }
 
-    pub async fn probe_whoosh_peer_addr(
+    pub async fn probe_whoosh_peer_info(
         target_addr: SocketAddr,
         timeout_dur: Duration,
-    ) -> Option<String> {
+    ) -> Option<WhooshProbePeerInfo> {
         let Ok(Ok(stream)) = tokio::time::timeout(timeout_dur, TcpStream::connect(target_addr)).await
         else {
             return None;
@@ -2302,14 +2355,56 @@ impl WhooshCoreNode {
         }
         let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
         if val.get("packet_kind").and_then(|v| v.as_str()) == Some("whoosh_probe_pong") {
-            return Some(
-                val.get("peer_id")
+            let tcp_port = val
+                .get("tcp_port")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|p| *p > 0)
+                .unwrap_or(target_addr.port());
+            let http_port = val
+                .get("http_port")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(0);
+            return Some(WhooshProbePeerInfo {
+                peer_id: val
+                    .get("peer_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
+                    .trim()
                     .to_string(),
-            );
+                display_name: val
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                device_type: val
+                    .get("device_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                fingerprint: val
+                    .get("fingerprint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                tcp_port,
+                http_port,
+            });
         }
         None
+    }
+
+    pub async fn probe_whoosh_peer_addr(
+        target_addr: SocketAddr,
+        timeout_dur: Duration,
+    ) -> Option<String> {
+        Self::probe_whoosh_peer_info(target_addr, timeout_dur)
+            .await
+            .map(|info| info.peer_id)
     }
 
     pub async fn verify_peer_online_for_send(
@@ -2370,8 +2465,40 @@ impl WhooshCoreNode {
 
         for entry in live_snapshot {
             let pid = &entry.device.peer_id;
-            if let Some(tx) = self.usb_tx_channels.get(pid) {
+            let tx_opt = self.usb_tx_channels.get(pid).map(|r| r.value().clone());
+            if let Some(tx) = tx_opt {
                 if !tx.is_closed() {
+                    if entry.device.transport != TransportKind::UsbDirect
+                        && now.duration_since(entry.last_seen) >= Duration::from_secs(12)
+                    {
+                        let _ = tx.send("{\"packet_kind\":\"usb_bye\"}\n".to_string());
+                        self.usb_tx_channels
+                            .remove_if(pid, |_, cur| cur.same_channel(&tx));
+                        let alive = match parse_host_port(&entry.device.ip_addr, entry.device.tcp_port) {
+                            Some(addr) => Self::probe_whoosh_peer_addr(addr, Duration::from_millis(1000))
+                                .await
+                                .map(|pong_pid| pong_pid.is_empty() || pong_pid == *pid)
+                                .unwrap_or(false),
+                            None => false,
+                        };
+                        if alive {
+                            self.probe_failures.remove(pid);
+                            if let Some(mut live) = self.live_peers.get_mut(pid) {
+                                live.last_seen = Instant::now();
+                            }
+                            if let Some(addr) = parse_host_port(&entry.device.ip_addr, entry.device.tcp_port) {
+                                let this = self.clone();
+                                let pid_clone = pid.clone();
+                                tokio::spawn(async move {
+                                    let _ = this.establish_outbound_lan_control_stream(addr, pid_clone).await;
+                                });
+                            }
+                        } else {
+                            self.live_peers.remove(pid);
+                            self.probe_failures.remove(pid);
+                        }
+                        continue;
+                    }
                     self.probe_failures.remove(pid);
                     if now.duration_since(entry.last_seen) >= Duration::from_secs(4) {
                         let _ = tx.send("{\"packet_kind\":\"usb_ping\"}\n".to_string());
@@ -2528,6 +2655,8 @@ impl WhooshCoreNode {
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let tx_pong = tx.clone();
+        let tx_cleanup = tx.clone();
         self.usb_tx_channels.insert(remote_id.clone(), tx);
 
         let this = self.clone();
@@ -2549,12 +2678,24 @@ impl WhooshCoreNode {
                                         if let Some(mut entry) = this.live_peers.get_mut(&pid_loop) {
                                             entry.last_seen = Instant::now();
                                         }
+                                        let _ = tx_pong.send("{\"packet_kind\":\"usb_pong\"}\n".to_string());
+                                    } else if kind == "usb_pong" {
+                                        if let Some(mut entry) = this.live_peers.get_mut(&pid_loop) {
+                                            entry.last_seen = Instant::now();
+                                        }
                                     } else if kind == "usb_bye" {
                                         break;
                                     } else if matches!(kind, "chat_msg" | "chat_group_invite" | "chat_read_ack" | "chat_seen_ack") {
                                         this.handle_incoming_chat_packet(val, peer_ip_str.clone());
                                     } else if kind == "clipboard_push" {
                                         this.handle_incoming_clipboard_packet(val, peer_ip_str.clone());
+                                    } else if kind == "usb_pull_request" {
+                                        let pull_id = val
+                                            .get("pull_id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        this.spawn_reverse_pull_stream(&pid_loop, pull_id, Some(addr));
                                     }
                                 }
                                 line.clear();
@@ -2581,16 +2722,61 @@ impl WhooshCoreNode {
                     }
                 }
             }
-            this.usb_tx_channels.remove(&pid_loop);
-            if Self::probe_whoosh_peer_addr(addr, Duration::from_millis(800))
-                .await
-                .is_none()
+            let was_current = this
+                .usb_tx_channels
+                .remove_if(&pid_loop, |_, cur| cur.same_channel(&tx_cleanup))
+                .is_some();
+            if was_current
+                && Self::probe_whoosh_peer_addr(addr, Duration::from_millis(800))
+                    .await
+                    .is_none()
             {
                 this.live_peers.remove(&pid_loop);
             }
         });
 
         Ok(())
+    }
+
+    pub(crate) fn spawn_reverse_pull_stream(
+        self: &Arc<Self>,
+        peer_id: &str,
+        pull_id: String,
+        fallback_addr: Option<SocketAddr>,
+    ) {
+        if pull_id.is_empty() {
+            return;
+        }
+        let dial_addr = self
+            .live_peers
+            .get(peer_id)
+            .filter(|e| e.device.transport != TransportKind::UsbDirect)
+            .and_then(|e| parse_host_port(&e.device.ip_addr, e.device.tcp_port))
+            .or_else(|| {
+                self.known_direct_peers
+                    .get(peer_id)
+                    .and_then(|d| parse_host_port(&d.ip_addr, d.tcp_port))
+            })
+            .or(fallback_addr);
+        let Some(target) = dial_addr else {
+            return;
+        };
+        let node = self.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(mut stream)) =
+                tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)).await
+            else {
+                return;
+            };
+            let ready_line =
+                format!("{{\"packet_kind\":\"usb_pull_ready\",\"pull_id\":\"{pull_id}\"}}\n");
+            if stream.write_all(ready_line.as_bytes()).await.is_err()
+                || stream.flush().await.is_err()
+            {
+                return;
+            }
+            let _ = node.handle_incoming_stream(stream, target).await;
+        });
     }
 
     pub fn set_desktop_alert_hook(

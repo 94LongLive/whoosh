@@ -64,6 +64,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>whoosh! 需要在局域网中发现并直连附近设备进行高速 P2P 文件传输</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_whoosh._tcp</string>
+  </array>
 </dict>
 </plist>
 PLIST

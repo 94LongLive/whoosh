@@ -15,7 +15,8 @@ pub use lan_p2p::{
     beacon_from_mdns_properties, bind_dual_stack_tcp_listener, build_mdns_properties,
     derive_tofu_pin, format_host_port, format_speed_label, normalize_ip_addr, parse_host_port,
     parse_ip_literal, DesktopIncomingAlert, IncomingClipboardView, LanStreamStartOutcome,
-    LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView, WhooshCoreNode, MDNS_SERVICE_TYPE,
+    LiveDiscoveredPeer, OutgoingPairView, PendingTofuOfferView, WhooshCoreNode,
+    WhooshProbePeerInfo, MDNS_SERVICE_TYPE,
 };
 pub use store::{
     now_millis, resolve_non_colliding_path, sanitize_filename, DesktopPrefs, PeerDevice,
@@ -1761,5 +1762,260 @@ mod tests {
             remote_seen_hello.load(Ordering::Relaxed),
             "desktop must re-establish outbound usb_hello control stream when QR peer comes back online"
         );
+    }
+
+    #[tokio::test]
+    async fn zombie_usb_tx_channel_reprobes_and_recovers_peer_without_clobbering_newer_channel() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let store = Arc::new(WhooshStore::open(None).unwrap());
+        let node = WhooshCoreNode::start(store, 0, 0, false).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_port = listener.local_addr().unwrap().port();
+        let peer_id = format!("peer_zombie_{}", Uuid::new_v4().simple());
+        let peer_fp = format!("sha256:zombie_{}", Uuid::new_v4().simple());
+
+        let hello_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_ping_pong = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let pid = peer_id.clone();
+            let fp = peer_fp.clone();
+            let h_cnt = hello_count.clone();
+            let pong_flag = seen_ping_pong.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let pid_c = pid.clone();
+                    let fp_c = fp.clone();
+                    let hc = h_cnt.clone();
+                    let pf = pong_flag.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            let kind = v.get("packet_kind").and_then(|k| k.as_str()).unwrap_or("");
+                            if kind == "whoosh_probe_ping" {
+                                let pong = format!(
+                                    "{{\"packet_kind\":\"whoosh_probe_pong\",\"peer_id\":\"{pid_c}\",\"tcp_port\":{peer_port}}}\n"
+                                );
+                                let _ = w.write_all(pong.as_bytes()).await;
+                                let _ = w.flush().await;
+                            } else if kind == "usb_hello" {
+                                hc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let ack = format!(
+                                    "{{\"packet_kind\":\"usb_hello_ack\",\"peer_id\":\"{pid_c}\",\"display_name\":\"Recovered Phone\",\"device_type\":\"mobile\",\"fingerprint\":\"{fp_c}\",\"tcp_port\":{peer_port}}}\n"
+                                );
+                                let _ = w.write_all(ack.as_bytes()).await;
+                                let _ = w.flush().await;
+                                let _ = w.write_all(b"{\"packet_kind\":\"usb_pong\"}\n").await;
+                                let _ = w.flush().await;
+                                pf.store(true, std::sync::atomic::Ordering::SeqCst);
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // Simulate an already-connected peer whose silent background socket went stale >12s ago
+        node.record_direct_peer(
+            whoosh_protocol::LanBeaconPacket {
+                proto: "whoosh-lan-v1".into(),
+                peer_id: peer_id.clone(),
+                display_name: "Recovered Phone".into(),
+                device_type: "mobile".into(),
+                fingerprint: peer_fp,
+                tcp_port: peer_port,
+                http_port: 0,
+                dnd_enabled: false,
+                sent_at_ms: now_millis(),
+            },
+            "127.0.0.1".into(),
+        );
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        node.usb_tx_channels.insert(peer_id.clone(), old_tx.clone());
+        if let Some(mut entry) = node.live_peers.get_mut(&peer_id) {
+            entry.last_seen = std::time::Instant::now() - std::time::Duration::from_secs(20);
+        }
+
+        node.run_reachability_probe_once().await;
+
+        // Zombie channel receives usb_bye while a fresh channel replaces it
+        let bye_msg = old_rx.try_recv().unwrap_or_default();
+        assert!(bye_msg.contains("usb_bye"));
+        for _ in 0..30 {
+            if hello_count.load(std::sync::atomic::Ordering::SeqCst) >= 1
+                && seen_ping_pong.load(std::sync::atomic::Ordering::SeqCst)
+                && node
+                    .usb_tx_channels
+                    .get(&peer_id)
+                    .map(|cur| !cur.value().same_channel(&old_tx))
+                    .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(node.list_online_peers().iter().any(|p| p.peer_id == peer_id && p.online));
+        assert!(
+            node.usb_tx_channels
+                .get(&peer_id)
+                .map(|cur| !cur.value().same_channel(&old_tx))
+                .unwrap_or(false),
+            "fresh control channel must replace stale zombie channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_lan_control_stream_handles_reverse_pull_file_transfer_from_mobile() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use whoosh_protocol::{
+            derive_transfer_aead_key, seal_chunk_payload, FileChunkHeader,
+            TransferDecisionPacket, TransferOfferFileItem, TransferOfferHeader,
+            CIPHER_CHACHA20_POLY1305,
+        };
+
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_rev_pull_rx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+
+        let store = Arc::new(WhooshStore::open(None).unwrap());
+        let mut prefs = store.get_prefs().unwrap();
+        prefs.save_dir = tmp_rx.to_string_lossy().to_string();
+        store.save_prefs(&prefs).unwrap();
+
+        let mob_id = format!("peer_mob_rev_{}", Uuid::new_v4().simple());
+        let mob_fp = format!("sha256:mob_rev_{}", Uuid::new_v4().simple());
+        store
+            .upsert_trusted_peer(&PeerDevice {
+                peer_id: mob_id.clone(),
+                display_name: "Reverse Mobile".into(),
+                device_type: "mobile".into(),
+                fingerprint: mob_fp.clone(),
+                transport: TransportKind::LanQuic,
+                trust_level: TrustLevel::TrustedPermanent,
+                network_hint: String::new(),
+                online: true,
+                ip_addr: "127.0.0.1".into(),
+                tcp_port: 0,
+                http_port: 0,
+                accent_hex: "#D0F0DC".into(),
+                badge_hex: "#10B981".into(),
+                remark: String::new(),
+                error_message: String::new(),
+            })
+            .unwrap();
+
+        let node = WhooshCoreNode::start(store.clone(), 0, 0, false).await.unwrap();
+        let mob_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mob_port = mob_listener.local_addr().unwrap().port();
+        let mob_addr = mob_listener.local_addr().unwrap();
+
+        let mob_id_srv = mob_id.clone();
+        let mob_fp_srv = mob_fp.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            // 1. Accept outbound usb_hello from Desktop
+            let (ctrl_stream, _) = mob_listener.accept().await.unwrap();
+            let (ctrl_r, mut ctrl_w) = ctrl_stream.into_split();
+            let mut ctrl_reader = BufReader::new(ctrl_r);
+            let mut hello_line = String::new();
+            ctrl_reader.read_line(&mut hello_line).await.unwrap();
+
+            let ack = format!(
+                "{{\"packet_kind\":\"usb_hello_ack\",\"peer_id\":\"{mob_id_srv}\",\"display_name\":\"Reverse Mobile\",\"device_type\":\"mobile\",\"fingerprint\":\"{mob_fp_srv}\",\"tcp_port\":{mob_port}}}\n"
+            );
+            ctrl_w.write_all(ack.as_bytes()).await.unwrap();
+            ctrl_w.flush().await.unwrap();
+
+            // 2. Request reverse pull stream from Desktop over the QR control tunnel
+            let pull_id = "rev_qr_pull_1";
+            let pull_req = format!("{{\"packet_kind\":\"usb_pull_request\",\"pull_id\":\"{pull_id}\"}}\n");
+            ctrl_w.write_all(pull_req.as_bytes()).await.unwrap();
+            ctrl_w.flush().await.unwrap();
+
+            // 3. Accept Desktop's dialed reverse data socket and receive usb_pull_ready
+            let (data_stream, _) = mob_listener.accept().await.unwrap();
+            let (data_r, mut data_w) = data_stream.into_split();
+            let mut data_reader = BufReader::new(data_r);
+            let mut ready_line = String::new();
+            data_reader.read_line(&mut ready_line).await.unwrap();
+            let ready: serde_json::Value = serde_json::from_str(&ready_line).unwrap();
+            assert_eq!(ready["packet_kind"], "usb_pull_ready");
+            assert_eq!(ready["pull_id"], pull_id);
+
+            // 4. Send real encrypted file offer + chunk + EOF back over the reverse pull socket
+            let payload = b"reverse-qr-file-payload-from-mobile-to-desktop!";
+            let nonce = "rev_qr_nonce_1";
+            let offer = TransferOfferHeader {
+                offer_id: "tx_rev_qr_1".into(),
+                sender_peer_id: mob_id_srv.clone(),
+                sender_name: "Reverse Mobile".into(),
+                sender_fingerprint: mob_fp_srv.clone(),
+                session_nonce: nonce.into(),
+                files: vec![TransferOfferFileItem {
+                    item_id: 1,
+                    file_name: "rev_qr_book.txt".into(),
+                    size_bytes: payload.len() as u64,
+                    blake3_hex: None,
+                }],
+                cipher_suite: Some(CIPHER_CHACHA20_POLY1305.into()),
+                sender_tcp_port: mob_port,
+                sender_device_type: Some("mobile".into()),
+                chat_attachment: false,
+                kvm_drag_drop: false,
+            };
+            let mut offer_line = serde_json::to_vec(&offer).unwrap();
+            offer_line.push(b'\n');
+            data_w.write_all(&offer_line).await.unwrap();
+            data_w.flush().await.unwrap();
+
+            let mut dec_line = String::new();
+            data_reader.read_line(&mut dec_line).await.unwrap();
+            let dec: TransferDecisionPacket = serde_json::from_str(&dec_line).unwrap();
+            assert!(dec.accepted);
+            let rx_fp = dec.receiver_fingerprint.unwrap();
+            let key = derive_transfer_aead_key(nonce, &mob_fp_srv, &rx_fp);
+
+            let sealed = seal_chunk_payload(&key, 1, 0, payload).unwrap();
+            let hdr = FileChunkHeader {
+                reserved: [0, 0, 0, 1],
+                item_id: 1,
+                offset: 0,
+            };
+            let frame = hdr.encode_frame(&sealed);
+            data_w.write_all(&(frame.len() as u32).to_be_bytes()).await.unwrap();
+            data_w.write_all(&frame).await.unwrap();
+            data_w.write_all(&0u32.to_be_bytes()).await.unwrap();
+            data_w.flush().await.unwrap();
+
+            let mut done_line = String::new();
+            data_reader.read_line(&mut done_line).await.unwrap();
+            let _ = done_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        node.establish_outbound_lan_control_stream(mob_addr, mob_id.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let history = store.list_transfers().unwrap();
+        assert!(
+            history.iter().any(|r| {
+                r.file_name == "rev_qr_book.txt"
+                    && r.status == TransferStatus::Completed
+                    && r.saved_path.as_ref().map(|p| std::fs::read(p).unwrap() == b"reverse-qr-file-payload-from-mobile-to-desktop!").unwrap_or(false)
+            }),
+            "desktop must receive and write reverse-QR mobile file via usb_pull_request"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_rx);
     }
 }

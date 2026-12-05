@@ -820,6 +820,19 @@ export default function App() {
   // Remark editing modal
   const [remarkModalPeer, setRemarkModalPeer] = useState<Peer | null>(null);
   const [remarkInput, setRemarkInput] = useState('');
+  const [manualIpConfirmTarget, setManualIpConfirmTarget] = useState<{
+    rawInput: string;
+    peer_id: string;
+    display_name: string;
+    device_type: string;
+    fingerprint: string;
+    ip_addr: string;
+    tcp_port: number;
+    http_port: number;
+    remark?: string;
+    already_trusted?: boolean;
+  } | null>(null);
+  const [confirmingManualIp, setConfirmingManualIp] = useState(false);
 
   // Encrypted Chat state
   const [chatProfile, setChatProfile] = useState<ChatProfile>({
@@ -835,6 +848,7 @@ export default function App() {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [burnMode, setBurnMode] = useState(false);
   const [burnSeconds, setBurnSeconds] = useState(10);
+  const [showChatRoomMenu, setShowChatRoomMenu] = useState(false);
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [profileNickInput, setProfileNickInput] = useState('');
@@ -1176,15 +1190,17 @@ export default function App() {
     return () => window.clearInterval(fast);
   }, [activeTransfers.length, activeReceive?.source, activeReceive?.status]);
 
-  // Seeing the Chat tab clears unread badges immediately without clicking each conversation
+  // Seeing an open conversation clears its unread badge without wiping unread counts of other rooms
   useEffect(() => {
-    if (tab !== 'chat' || totalUnread <= 0) return;
+    if (tab !== 'chat' || !activeChatId) return;
+    const conv = chatConversations.find((c) => c.chat_id === activeChatId);
+    if (!conv || conv.unread_count <= 0) return;
     void fetch(`${API_BASE}/ipc/chat.mark_read`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ all: true }),
+      body: JSON.stringify({ chat_id: activeChatId }),
     }).then(() => loadAll());
-  }, [tab, totalUnread]);
+  }, [tab, activeChatId, chatConversations]);
 
   // When viewing a specific conversation with unseen incoming messages, mark seen & send chat_seen_ack
   useEffect(() => {
@@ -1313,6 +1329,10 @@ export default function App() {
           setActionBubble(null);
           return;
         }
+        if (manualIpConfirmTarget) {
+          setManualIpConfirmTarget(null);
+          return;
+        }
         if (remarkModalPeer) {
           setRemarkModalPeer(null);
           return;
@@ -1388,7 +1408,7 @@ export default function App() {
       window.removeEventListener('whoosh-shortcut', onNativeShortcut);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [tab, rtcState, pairingUrl, incomingPinModal, outgoingPairModal, pendingTofu, pendingRtcOffer, peerContextMenu, fileDragOverlay.active, showManualPublicIpModal]);
+  }, [tab, rtcState, pairingUrl, incomingPinModal, outgoingPairModal, pendingTofu, pendingRtcOffer, peerContextMenu, fileDragOverlay.active, showManualPublicIpModal, manualIpConfirmTarget]);
 
   const placementTextMap: Record<KvmPlacement, string> = {
     left: '左侧',
@@ -2244,51 +2264,103 @@ export default function App() {
     connectWebRtcRoom();
   };
 
+  const isManualIpInput = (raw: string): boolean => {
+    const t = raw.trim();
+    if (!t || t.includes('?') || t.includes('#')) return false;
+    const authority = t.replace(/^[a-zA-Z]+:\/\//, '').split('/')[0] || '';
+    if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?$/.test(authority)) return true;
+    if (/^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/.test(authority)) return true;
+    if (/^[0-9a-fA-F:]+$/.test(authority) && authority.includes(':')) return true;
+    return false;
+  };
+
+  const finalizeDirectPeerConnection = async (dp: {
+    peer_id: string;
+    display_name: string;
+    ip_addr: string;
+    tcp_port: number;
+    already_trusted?: boolean;
+  }) => {
+    setTargetPeer(dp.peer_id);
+    setSendMode('lan');
+    setTab('home');
+    await loadAll();
+    if (dp.already_trusted) {
+      setToast(`已通过加密通道连接已信任设备 ${dp.display_name}`);
+    } else {
+      try {
+        const pairRes = await fetch(`${API_BASE}/ipc/trust.request_pair`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ peer_id: dp.peer_id }),
+        }).then((r) => r.json());
+        if (pairRes?.success && pairRes.data?.pair) {
+          setOutgoingPairModal(pairRes.data.pair as OutgoingPair);
+        }
+      } catch {
+        // fallback toast below
+      }
+      setToast(`首次连接 ${dp.display_name}，请双方核对 4 位安全验证码并确认`);
+    }
+  };
+
+  const confirmManualIpConnect = async () => {
+    if (!manualIpConfirmTarget || confirmingManualIp) return;
+    setConfirmingManualIp(true);
+    try {
+      const res = await fetch(`${API_BASE}/ipc/cmd_scan_or_join_room`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: manualIpConfirmTarget.rawInput, probe_only: false }),
+      }).then((r) => r.json());
+      if (res?.success && res.data?.direct_peer) {
+        const dp = res.data.direct_peer;
+        setManualIpConfirmTarget(null);
+        setExternalUrl('');
+        await finalizeDirectPeerConnection(dp);
+      } else {
+        showToast(res?.message || '手动 IP 连接失败，请确认对方设备在线', 'error');
+      }
+    } catch {
+      showToast('手动 IP 连接失败，请确认本地服务正常运行', 'error');
+    } finally {
+      setConfirmingManualIp(false);
+    }
+  };
+
   const joinExternalUrl = async () => {
     if (joiningExternal) return;
     const trimmed = externalUrl.trim();
     if (!trimmed) {
-      setToast('请先粘贴配对链接');
+      setToast('请先粘贴配对链接或输入设备 IP 地址');
       return;
     }
     setJoiningExternal(true);
     try {
+      const manualIp = isManualIpInput(trimmed);
       let joinedDirect = false;
       try {
         const res = await fetch(`${API_BASE}/ipc/cmd_scan_or_join_room`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: trimmed }),
+          body: JSON.stringify({ url: trimmed, probe_only: manualIp }),
         }).then((r) => r.json());
-        if (res?.success && res.data?.direct_peer) {
-          const dp = res.data.direct_peer as {
-            peer_id: string;
-            display_name: string;
-            ip_addr: string;
-            tcp_port: number;
-            already_trusted?: boolean;
-          };
-          setTargetPeer(dp.peer_id);
-          setSendMode('lan');
-          setTab('home');
-          await loadAll();
-          if (dp.already_trusted) {
-            setToast(`已通过加密通道连接已信任设备 ${dp.display_name}`);
-          } else {
-            try {
-              const pairRes = await fetch(`${API_BASE}/ipc/trust.request_pair`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ peer_id: dp.peer_id }),
-              }).then((r) => r.json());
-              if (pairRes?.success && pairRes.data?.pair) {
-                setOutgoingPairModal(pairRes.data.pair as OutgoingPair);
-              }
-            } catch {
-              // fallback toast below
-            }
-            setToast(`首次连接 ${dp.display_name}，请双方核对 4 位安全验证码并确认`);
+        if (manualIp) {
+          if (res?.success && res.data?.direct_peer) {
+            setManualIpConfirmTarget({
+              rawInput: trimmed,
+              ...res.data.direct_peer,
+            });
+            return;
           }
+          showToast(
+            res?.message || '未能探测到该 IP 上的 Whoosh! 设备，请确认对方已打开 App 且在同一局域网',
+            'error',
+          );
+          return;
+        }
+        if (res?.success && res.data?.direct_peer) {
+          await finalizeDirectPeerConnection(res.data.direct_peer);
           joinedDirect = true;
           return;
         }
@@ -2297,6 +2369,10 @@ export default function App() {
           return;
         }
       } catch {
+        if (manualIp) {
+          showToast('探测 IP 地址失败，请确认本地服务正常运行', 'error');
+          return;
+        }
         if (trimmed.includes('ep=')) {
           setToast('接入加密配对链接失败，请确认本地服务正常运行');
           return;
@@ -2307,7 +2383,7 @@ export default function App() {
       if (!joinedDirect) {
         const parsed = parsePairingLink(trimmed);
         if (!parsed) {
-          setToast('链接格式无效：需要包含 ?r=房间号 和 #key=密钥');
+          setToast('输入格式无效：请粘贴加密配对链接或输入设备 IP（如 192.168.1.25）');
           return;
         }
         connectWebRtcRoom(parsed.roomId, parsed.secretKey);
@@ -3941,6 +4017,85 @@ export default function App() {
         </div>
       )}
 
+      {manualIpConfirmTarget && (
+        <div
+          className="modal-backdrop"
+          data-testid="desk-manual-ip-confirm-modal"
+          onClick={() => !confirmingManualIp && setManualIpConfirmTarget(null)}
+        >
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: '0 0 8px' }}>确认手动 IP 连接</h3>
+            <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--muted)' }}>
+              已探测到目标地址的 Whoosh! 设备，请确认身份与地址信息后建立连接：
+            </p>
+            <div
+              style={{
+                background: 'var(--bg-soft)',
+                borderRadius: 14,
+                padding: '12px 14px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                fontSize: 13,
+                marginBottom: 14,
+              }}
+            >
+              <div>
+                <strong>设备名称：</strong>
+                <span>{manualIpConfirmTarget.remark?.trim() || manualIpConfirmTarget.display_name}</span>
+                {manualIpConfirmTarget.remark?.trim() && (
+                  <span style={{ color: 'var(--muted)', marginLeft: 6 }}>
+                    ({manualIpConfirmTarget.display_name})
+                  </span>
+                )}
+              </div>
+              <div>
+                <strong>目标地址：</strong>
+                <code className="selectable-text">
+                  {manualIpConfirmTarget.ip_addr}
+                  {manualIpConfirmTarget.tcp_port > 0
+                    ? `:${manualIpConfirmTarget.tcp_port}`
+                    : manualIpConfirmTarget.http_port > 0
+                      ? `:${manualIpConfirmTarget.http_port}`
+                      : ''}
+                </code>
+              </div>
+              <div>
+                <strong>唯一编号：</strong>
+                <code className="selectable-text">{manualIpConfirmTarget.peer_id}</code>
+              </div>
+              <div>
+                <strong>安全指纹：</strong>
+                <code className="selectable-text">{manualIpConfirmTarget.fingerprint}</code>
+              </div>
+              <div>
+                <strong>信任状态：</strong>
+                <span>{manualIpConfirmTarget.already_trusted ? '已永久信任设备' : '未信任（连接后需核对安全码）'}</span>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={confirmingManualIp}
+                onClick={() => setManualIpConfirmTarget(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="desk-manual-ip-confirm-btn"
+                disabled={confirmingManualIp}
+                onClick={() => void confirmManualIpConnect()}
+              >
+                {confirmingManualIp ? '正在建立连接…' : '确认连接'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {remarkModalPeer && (
         <div className="modal-backdrop" onClick={() => setRemarkModalPeer(null)}>
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
@@ -5395,16 +5550,11 @@ export default function App() {
             )}
             {activeReceive.savedPath && (
               <button
+                type="button"
                 className="pill-btn primary"
-                onClick={() =>
-                  void fetch(`${API_BASE}/ipc/native.reveal_path`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ path: activeReceive.savedPath }),
-                  })
-                }
+                onClick={() => void revealNativePath(activeReceive.savedPath)}
               >
-                在访达中查看文件
+                定位所在目录
               </button>
             )}
           </div>
@@ -5573,14 +5723,14 @@ export default function App() {
               </div>
             </div>
 
-            <h3 style={{ marginTop: 18 }}>2. 接入外部配对链接（自动解密多 IP 通道并逐个直连）</h3>
+            <h3 style={{ marginTop: 18 }}>2. 接入外部配对链接或手动输入 IP 地址</h3>
             <input
               className="desk-input"
               data-testid="desk-join-input"
               disabled={joiningExternal}
               value={externalUrl}
               onChange={(e) => setExternalUrl(e.target.value)}
-              placeholder="粘贴加密配对链接 whoosh://pair?r=...&ep=...#key=..."
+              placeholder="粘贴加密配对链接 whoosh://pair?... 或输入 IP（如 192.168.1.25）"
               style={{ marginBottom: 10 }}
             />
             <button
@@ -5592,10 +5742,10 @@ export default function App() {
               {joiningExternal ? (
                 <>
                   <span className="inline-spinner" aria-hidden="true" />
-                  <span>正在解密并自动测试连接…</span>
+                  <span>正在解密或探测设备地址…</span>
                 </>
               ) : (
-                '解密并自动测试连接'
+                '解密 / 探测并连接'
               )}
             </button>
             {joiningExternal && (
@@ -5605,7 +5755,7 @@ export default function App() {
                 style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10 }}
               >
                 <span className="inline-spinner" aria-hidden="true" style={{ color: 'var(--accent)', marginRight: 0 }} />
-                <span>正在解密配对链接并逐个探测候选网络地址，请稍候…</span>
+                <span>正在解密配对链接或探测手动 IP 地址，请稍候…</span>
               </div>
             )}
           </div>
@@ -6196,7 +6346,10 @@ export default function App() {
                       body: JSON.stringify({ chat_id: c.chat_id }),
                     });
                     if (swipedChatId === c.chat_id) setSwipedChatId('');
-                    if (activeChatId === c.chat_id) setActiveChatId('');
+                    if (activeChatId === c.chat_id) {
+                      setActiveChatId('');
+                      setShowChatRoomMenu(false);
+                    }
                     await loadAll();
                   };
                   return (
@@ -6243,6 +6396,7 @@ export default function App() {
                               return;
                             }
                             setActiveChatId(c.chat_id);
+                            setShowChatRoomMenu(false);
                             setShowEmojiPicker(false);
                             await fetch(`${API_BASE}/ipc/chat.mark_read`, {
                               method: 'POST',
@@ -6440,25 +6594,145 @@ export default function App() {
                           : '端到端加密直连会话 · 密钥不出设备'}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="pill-btn danger"
-                      style={{ padding: '6px 12px', fontSize: 12 }}
-                      onClick={async () => {
-                        await fetch(`${API_BASE}/ipc/chat.delete_conversation`, {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ chat_id: activeConv.chat_id }),
-                        });
-                        setActiveChatId('');
-                        await loadAll();
-                      }}
-                    >
-                      删除会话
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'relative' }}>
+                      {burnMode && (
+                        <span
+                          className="status-chip"
+                          style={{
+                            fontSize: 11,
+                            padding: '4px 9px',
+                            background: 'rgba(234, 88, 12, 0.12)',
+                            color: '#EA580C',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            fontWeight: 700,
+                          }}
+                        >
+                          <SvgFlame size={12} />
+                          <span>阅后 {burnSeconds}s 自焚</span>
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="desk-chat-room-menu-btn"
+                        aria-label="对话更多选项"
+                        className="pill-btn"
+                        style={{
+                          padding: '6px 10px',
+                          background: burnMode ? 'rgba(234, 88, 12, 0.12)' : 'rgba(255,255,255,0.86)',
+                          color: burnMode ? '#EA580C' : 'var(--ink)',
+                          border: burnMode ? '1px solid rgba(234, 88, 12, 0.35)' : '1px solid rgba(30,36,56,0.10)',
+                        }}
+                        onClick={() => setShowChatRoomMenu((v) => !v)}
+                      >
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <circle cx="5" cy="12" r="2" />
+                          <circle cx="12" cy="12" r="2" />
+                          <circle cx="19" cy="12" r="2" />
+                        </svg>
+                      </button>
+                      {showChatRoomMenu && (
+                        <div
+                          data-testid="desk-chat-room-menu"
+                          style={{
+                            position: 'absolute',
+                            top: 'calc(100% + 8px)',
+                            right: 0,
+                            width: 224,
+                            padding: 8,
+                            borderRadius: 16,
+                            background: 'rgba(255,255,255,0.92)',
+                            backdropFilter: 'blur(20px)',
+                            border: '1px solid rgba(255,255,255,0.95)',
+                            boxShadow: '0 14px 32px rgba(108, 92, 231, 0.18)',
+                            zIndex: 60,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            data-testid="desk-chat-burn-toggle"
+                            className="pill-btn"
+                            style={{
+                              width: '100%',
+                              justifyContent: 'space-between',
+                              padding: '8px 10px',
+                              fontSize: 12.5,
+                              background: burnMode ? '#ffedd5' : 'rgba(243,242,250,0.85)',
+                              color: burnMode ? '#c2410c' : 'var(--ink)',
+                              fontWeight: 700,
+                            }}
+                            onClick={() => setBurnMode((v) => !v)}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              <SvgFlame size={14} />
+                              <span>阅后自焚</span>
+                            </span>
+                            <span style={{ fontSize: 11, opacity: 0.9 }}>
+                              {burnMode ? '已开启' : '已关闭'}
+                            </span>
+                          </button>
+                          {burnMode && (
+                            <div style={{ display: 'flex', gap: 6, padding: '0 2px' }}>
+                              {[5, 10, 30].map((secs) => (
+                                <button
+                                  key={secs}
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{
+                                    flex: 1,
+                                    justifyContent: 'center',
+                                    padding: '5px 0',
+                                    fontSize: 11,
+                                    background: burnSeconds === secs ? '#EA580C' : 'rgba(243,242,250,0.9)',
+                                    color: burnSeconds === secs ? '#fff' : 'var(--ink)',
+                                    fontWeight: 700,
+                                  }}
+                                  onClick={() => setBurnSeconds(secs)}
+                                >
+                                  {secs}s
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <div style={{ height: 1, background: 'rgba(30,36,56,0.08)', margin: '2px 4px' }} />
+                          <button
+                            type="button"
+                            data-testid="desk-chat-delete-conv"
+                            className="pill-btn"
+                            style={{
+                              width: '100%',
+                              justifyContent: 'flex-start',
+                              gap: 7,
+                              padding: '8px 10px',
+                              fontSize: 12.5,
+                              background: 'rgba(239, 68, 68, 0.10)',
+                              color: '#DC2626',
+                              fontWeight: 700,
+                            }}
+                            onClick={async () => {
+                              setShowChatRoomMenu(false);
+                              await fetch(`${API_BASE}/ipc/chat.delete_conversation`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ chat_id: activeConv.chat_id }),
+                              });
+                              setActiveChatId('');
+                              await loadAll();
+                            }}
+                          >
+                            <SvgTrash size={14} />
+                            <span>删除对话</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="chat-messages" ref={chatMessagesRef}>
+                  <div className="chat-messages" ref={chatMessagesRef} onClick={() => setShowChatRoomMenu(false)}>
                     {convMessages.map((m) => {
                       const needTapReveal = m.burn_after_read && !m.outgoing && !m.revealed_at_ms && !m.burned;
                       const remainSecs =
@@ -6668,34 +6942,6 @@ export default function App() {
                         if (file) void sendChatFileAttachment(file);
                       }}
                     />
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        style={{
-                          padding: '5px 12px',
-                          fontSize: 12,
-                          background: burnMode ? '#ffedd5' : '#fff',
-                          color: burnMode ? '#c2410c' : 'var(--muted)',
-                        }}
-                        onClick={() => setBurnMode((v) => !v)}
-                      >
-                        <SvgFlame size={13} />
-                        <span>{burnMode ? '阅后自焚已开' : '开启阅后自焚'}</span>
-                      </button>
-                      {burnMode && (
-                        <select
-                          value={burnSeconds}
-                          onChange={(e) => setBurnSeconds(Number(e.target.value))}
-                          className="desk-input"
-                          style={{ width: 'auto', padding: '4px 10px', fontSize: 12 }}
-                        >
-                          <option value={5}>5 秒后销毁</option>
-                          <option value={10}>10 秒后销毁</option>
-                          <option value={30}>30 秒后销毁</option>
-                        </select>
-                      )}
-                    </div>
                     <div className="quick-text-row" style={{ marginBottom: 0 }}>
                       <button
                         type="button"

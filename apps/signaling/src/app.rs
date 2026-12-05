@@ -24,7 +24,7 @@ use tower_http::cors::{Any, CorsLayer};
 use whoosh_core::{
     format_host_port, format_speed_label, generate_room_id, is_valid_room_id, normalize_ip_addr,
     now_millis, parse_host_port, parse_ip_literal, resolve_non_colliding_path,
-    LanStreamStartOutcome, TransferRecord, WhooshCoreNode,
+    LanStreamStartOutcome, TransferRecord, WhooshCoreNode, WhooshProbePeerInfo,
 };
 use whoosh_hwlink::{
     close_adb_forward_tunnel, close_adb_reverse_tunnel, list_usbmuxd_usb_devices,
@@ -1181,6 +1181,9 @@ where
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let tx_w = tx.clone();
+    let tx_pong = tx.clone();
+    let tx_r = tx.clone();
     state.core.usb_tx_channels.insert(peer_id.clone(), tx);
 
     let state_w = state.clone();
@@ -1212,16 +1215,22 @@ where
                 }
             }
         }
-        state_w.core.usb_tx_channels.remove(&pid_w);
-        state_w.usb_bridge_proxies.remove(&dk_w);
-        if state_w
+        let was_current = state_w
             .core
-            .live_peers
-            .get(&pid_w)
-            .map(|e| e.device.transport == whoosh_protocol::TransportKind::UsbDirect)
-            .unwrap_or(false)
-        {
-            state_w.core.live_peers.remove(&pid_w);
+            .usb_tx_channels
+            .remove_if(&pid_w, |_, cur| cur.same_channel(&tx_w))
+            .is_some();
+        if was_current {
+            state_w.usb_bridge_proxies.remove(&dk_w);
+            if state_w
+                .core
+                .live_peers
+                .get(&pid_w)
+                .map(|e| e.device.transport == whoosh_protocol::TransportKind::UsbDirect)
+                .unwrap_or(false)
+            {
+                state_w.core.live_peers.remove(&pid_w);
+            }
         }
     })
     .abort_handle();
@@ -1230,6 +1239,7 @@ where
     let pid_r = peer_id.clone();
     let dk_r = device_key.clone();
     let peer_ip_str = pull_target.ip().to_string();
+    let is_usb_transport = transport_kind == "usb_direct";
     let h_r = tokio::spawn(async move {
         let mut line = String::new();
         loop {
@@ -1240,6 +1250,11 @@ where
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
                         let kind = val.get("packet_kind").and_then(|v| v.as_str()).unwrap_or("");
                         if kind == "usb_ping" {
+                            if let Some(mut entry) = state_r.core.live_peers.get_mut(&pid_r) {
+                                entry.last_seen = std::time::Instant::now();
+                            }
+                            let _ = tx_pong.send("{\"packet_kind\":\"usb_pong\"}\n".to_string());
+                        } else if kind == "usb_pong" {
                             if let Some(mut entry) = state_r.core.live_peers.get_mut(&pid_r) {
                                 entry.last_seen = std::time::Instant::now();
                             }
@@ -1261,10 +1276,30 @@ where
                                 .to_string();
                             if !pull_id.is_empty() {
                                 let state_p = state_r.clone();
+                                let dial_target = if is_usb_transport {
+                                    pull_target
+                                } else {
+                                    state_r
+                                        .core
+                                        .live_peers
+                                        .get(&pid_r)
+                                        .and_then(|e| {
+                                            let ip = e.device.ip_addr.trim();
+                                            let port = e.device.tcp_port;
+                                            if ip.is_empty() || port == 0 {
+                                                None
+                                            } else if ip.contains(':') {
+                                                format!("[{ip}]:{port}").parse::<SocketAddr>().ok()
+                                            } else {
+                                                format!("{ip}:{port}").parse::<SocketAddr>().ok()
+                                            }
+                                        })
+                                        .unwrap_or(pull_target)
+                                };
                                 tokio::spawn(async move {
                                     let Ok(Ok(mut stream)) = tokio::time::timeout(
                                         Duration::from_secs(3),
-                                        tokio::net::TcpStream::connect(pull_target),
+                                        tokio::net::TcpStream::connect(dial_target),
                                     )
                                     .await
                                     else {
@@ -1280,7 +1315,7 @@ where
                                     }
                                     let _ = state_p
                                         .core
-                                        .handle_incoming_stream(stream, pull_target)
+                                        .handle_incoming_stream(stream, dial_target)
                                         .await;
                                 });
                             }
@@ -1289,28 +1324,34 @@ where
                 }
             }
         }
-        state_r.core.usb_tx_channels.remove(&pid_r);
-        state_r.usb_bridge_proxies.remove(&dk_r);
-        if state_r
+        let was_current = state_r
             .core
-            .live_peers
-            .get(&pid_r)
-            .map(|e| e.device.transport == whoosh_protocol::TransportKind::UsbDirect)
-            .unwrap_or(false)
-        {
-            state_r.core.live_peers.remove(&pid_r);
-        } else if whoosh_core::WhooshCoreNode::probe_whoosh_peer_addr(
-            pull_target,
-            Duration::from_millis(800),
-        )
-        .await
-        .is_none()
-        {
-            state_r.core.live_peers.remove(&pid_r);
-        }
-        if let Some((_, handles)) = state_r.usb_task_aborts.remove(&dk_r) {
-            for h in handles {
-                h.abort();
+            .usb_tx_channels
+            .remove_if(&pid_r, |_, cur| cur.same_channel(&tx_r))
+            .is_some();
+        if was_current {
+            state_r.usb_bridge_proxies.remove(&dk_r);
+            if state_r
+                .core
+                .live_peers
+                .get(&pid_r)
+                .map(|e| e.device.transport == whoosh_protocol::TransportKind::UsbDirect)
+                .unwrap_or(false)
+            {
+                state_r.core.live_peers.remove(&pid_r);
+            } else if whoosh_core::WhooshCoreNode::probe_whoosh_peer_addr(
+                pull_target,
+                Duration::from_millis(800),
+            )
+            .await
+            .is_none()
+            {
+                state_r.core.live_peers.remove(&pid_r);
+            }
+            if let Some((_, handles)) = state_r.usb_task_aborts.remove(&dk_r) {
+                for h in handles {
+                    h.abort();
+                }
             }
         }
     })
@@ -2094,17 +2135,15 @@ fn prioritize_candidate_ips(
     scored.into_iter().map(|(_, _, ip)| ip).collect()
 }
 
-async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
-    let Some(target_addr) = parse_host_port(host, http_port) else {
-        return false;
-    };
+async fn fetch_remote_whoosh_health(host: &str, http_port: u16) -> Option<WhooshProbePeerInfo> {
+    let target_addr = parse_host_port(host, http_port)?;
     let Ok(Ok(mut stream)) = tokio::time::timeout(
         Duration::from_millis(850),
         tokio::net::TcpStream::connect(target_addr),
     )
     .await
     else {
-        return false;
+        return None;
     };
     let host_hdr = format_host_port(host, http_port);
     let req = format!("GET /v1/health HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
@@ -2112,7 +2151,7 @@ async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
         .await
         .is_err()
     {
-        return false;
+        return None;
     }
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
@@ -2127,16 +2166,115 @@ async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
     })
     .await;
     let text = String::from_utf8_lossy(&raw);
-    let Some((head, body)) = text.split_once("\r\n\r\n").or_else(|| text.split_once("\n\n")) else {
-        return false;
-    };
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))?;
     let status = head.lines().next().unwrap_or("");
     if !status.contains(" 200 ") && !status.ends_with(" 200") {
-        return false;
+        return None;
     }
-    serde_json::from_str::<Value>(body.trim())
-        .map(|v| v.get("success").and_then(|s| s.as_bool()) == Some(true))
-        .unwrap_or(false)
+    let val: Value = serde_json::from_str(body.trim()).ok()?;
+    if val.get("success").and_then(|s| s.as_bool()) != Some(true) {
+        return None;
+    }
+    let data = val.get("data").unwrap_or(&Value::Null);
+    let service = data.get("service").and_then(|v| v.as_str()).unwrap_or("");
+    let device_type = if let Some(dt) = data.get("device_type").and_then(|v| v.as_str()) {
+        dt.trim().to_string()
+    } else if service == "whoosh-signaling" {
+        "desktop".to_string()
+    } else {
+        "mobile".to_string()
+    };
+    Some(WhooshProbePeerInfo {
+        peer_id: data
+            .get("peer_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        display_name: data
+            .get("device_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        device_type,
+        fingerprint: data
+            .get("fingerprint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        tcp_port: data
+            .get("tcp_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(0),
+        http_port: data
+            .get("http_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(http_port),
+    })
+}
+
+async fn verify_http_health_endpoint(host: &str, http_port: u16) -> bool {
+    fetch_remote_whoosh_health(host, http_port).await.is_some()
+}
+
+fn merge_probe_peer_info(
+    primary: Option<WhooshProbePeerInfo>,
+    secondary: Option<WhooshProbePeerInfo>,
+) -> Option<WhooshProbePeerInfo> {
+    match (primary, secondary) {
+        (Some(mut a), Some(b)) => {
+            if a.peer_id.is_empty() {
+                a.peer_id = b.peer_id;
+            }
+            if a.display_name.is_empty() {
+                a.display_name = b.display_name;
+            }
+            if a.device_type.is_empty() {
+                a.device_type = b.device_type;
+            }
+            if a.fingerprint.is_empty() {
+                a.fingerprint = b.fingerprint;
+            }
+            if a.tcp_port == 0 {
+                a.tcp_port = b.tcp_port;
+            }
+            if a.http_port == 0 {
+                a.http_port = b.http_port;
+            }
+            Some(a)
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+async fn probe_manual_ip_peer(host: &str, url_port: u16) -> Option<WhooshProbePeerInfo> {
+    let timeout_dur = Duration::from_millis(950);
+    if url_port > 0 {
+        let tcp_fut = async {
+            let addr = parse_host_port(host, url_port)?;
+            WhooshCoreNode::probe_whoosh_peer_info(addr, timeout_dur).await
+        };
+        let http_fut = fetch_remote_whoosh_health(host, url_port);
+        let (tcp_res, http_res) = tokio::join!(tcp_fut, http_fut);
+        return merge_probe_peer_info(http_res, tcp_res);
+    }
+
+    let default_tcp_fut = async {
+        let addr = parse_host_port(host, 45889)?;
+        WhooshCoreNode::probe_whoosh_peer_info(addr, timeout_dur).await
+    };
+    let default_http_fut = fetch_remote_whoosh_health(host, 8080);
+    let (tcp_res, http_res) = tokio::join!(default_tcp_fut, default_http_fut);
+    merge_probe_peer_info(http_res, tcp_res)
 }
 
 async fn announce_self_to_remote_http(
@@ -2197,7 +2335,11 @@ async fn announce_self_to_remote_http(
 
 async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     let body = parse_optional_json(&bytes);
-    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let probe_only = body
+        .get("probe_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let parsed_url = parse_direct_peer_url(url);
 
     let room_id = parsed_url
@@ -2404,6 +2546,164 @@ async fn scan_or_join_handler(State(state): State<Arc<AppState>>, bytes: Bytes) 
                 format!("已自动解密并逐个测试全部 {total_candidates} 个候选地址，均无法建立连接"),
             );
         }
+    }
+
+    if let Some((_, host, url_port, params, _)) = &parsed_url {
+        if !params.contains_key("ep") && !params.contains_key("peer") {
+            let Some(norm_ip) = parse_ip_literal(host) else {
+                return api_error(
+                    WhooshErrorCode::Sig400InvalidRoomFormat,
+                    "请输入有效的加密配对链接或设备 IP 地址",
+                );
+            };
+            let canonical_host = norm_ip.to_string();
+            let Some(probe) = probe_manual_ip_peer(&canonical_host, *url_port).await else {
+                return api_error(
+                    WhooshErrorCode::Trn408IceTimeout,
+                    format!("未能探测到 {canonical_host} 上的 Whoosh! 设备，请确认对方已打开 App 且在同一局域网"),
+                );
+            };
+            if let Ok(self_id) = state.core.store.get_identity() {
+                if !probe.peer_id.is_empty() && probe.peer_id == self_id.peer_id {
+                    return api_error(
+                        WhooshErrorCode::Sig400InvalidRoomFormat,
+                        "不能连接本机设备",
+                    );
+                }
+            }
+            let resolved_peer_id = if probe.peer_id.is_empty() {
+                format!("peer_{canonical_host}")
+            } else {
+                probe.peer_id.clone()
+            };
+            let display_name = if probe.display_name.is_empty() {
+                format!("whoosh! ({canonical_host})")
+            } else {
+                probe.display_name.clone()
+            };
+            let device_type = if probe.device_type.is_empty() {
+                if probe.http_port > 0 {
+                    "desktop".to_string()
+                } else {
+                    "mobile".to_string()
+                }
+            } else {
+                probe.device_type.clone()
+            };
+            let fingerprint = if probe.fingerprint.is_empty() {
+                "sha256:direct".to_string()
+            } else {
+                probe.fingerprint.clone()
+            };
+            let remark = state
+                .core
+                .store
+                .get_peer_remarks()
+                .get(&resolved_peer_id)
+                .cloned()
+                .unwrap_or_default();
+            let already_trusted = matches!(
+                state.core.store.get_peer_trust(&resolved_peer_id).ok().flatten(),
+                Some(TrustLevel::TrustedPermanent)
+            );
+            let direct_peer = json!({
+                "peer_id": resolved_peer_id,
+                "display_name": display_name,
+                "device_type": device_type,
+                "fingerprint": fingerprint,
+                "ip_addr": canonical_host,
+                "tcp_port": probe.tcp_port,
+                "http_port": probe.http_port,
+                "remark": remark,
+                "already_trusted": already_trusted,
+            });
+            if probe_only {
+                return Json(ApiResponse::ok(json!({
+                    "room_id": room_id,
+                    "connected": false,
+                    "probe_only": true,
+                    "manual_ip": true,
+                    "direct_peer": direct_peer,
+                })))
+                .into_response();
+            }
+
+            if probe.http_port > 0 {
+                announce_self_to_remote_http(
+                    &state,
+                    &canonical_host,
+                    probe.http_port,
+                    &room_id,
+                    None,
+                )
+                .await;
+            }
+            state.core.record_direct_peer(
+                LanBeaconPacket {
+                    proto: "whoosh-lan-v1".into(),
+                    peer_id: resolved_peer_id,
+                    display_name,
+                    device_type,
+                    fingerprint,
+                    tcp_port: probe.tcp_port,
+                    http_port: probe.http_port,
+                    dnd_enabled: false,
+                    sent_at_ms: now_millis(),
+                },
+                canonical_host.clone(),
+            );
+            if probe.tcp_port > 0 {
+                if let Some(target_addr) = parse_host_port(&canonical_host, probe.tcp_port) {
+                    let rev_key = format!(
+                        "revlan:{}",
+                        format_host_port(&canonical_host, probe.tcp_port)
+                    );
+                    if !state.usb_bridge_proxies.contains_key(&rev_key) {
+                        let st = state.clone();
+                        let host_owned = canonical_host.clone();
+                        tokio::spawn(async move {
+                            let Ok(Ok(stream)) = tokio::time::timeout(
+                                Duration::from_millis(1200),
+                                tokio::net::TcpStream::connect(target_addr),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            st.usb_bridge_proxies.insert(rev_key.clone(), host_owned);
+                            let (r, w) = tokio::io::split(stream);
+                            if handshake_control_stream(
+                                st.clone(),
+                                rev_key.clone(),
+                                r,
+                                w,
+                                target_addr,
+                                "lan_quic",
+                                None,
+                            )
+                            .await
+                            .is_none()
+                            {
+                                st.usb_bridge_proxies.remove(&rev_key);
+                            }
+                        });
+                    }
+                }
+            }
+            return Json(ApiResponse::ok(json!({
+                "room_id": room_id,
+                "connected": true,
+                "probe_only": false,
+                "manual_ip": true,
+                "direct_peer": direct_peer,
+            })))
+            .into_response();
+        }
+    } else {
+        return api_error(
+            WhooshErrorCode::Sig400InvalidRoomFormat,
+            "请输入有效的加密配对链接或设备 IP 地址",
+        );
     }
 
     let mut direct_peer_json: Value = Value::Null;
@@ -3388,17 +3688,43 @@ async fn webrtc_save_received_handler(State(state): State<Arc<AppState>>, bytes:
 async fn native_reveal_path_handler(bytes: Bytes) -> Response {
     let body = parse_optional_json(&bytes);
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    if path.is_empty() || !Path::new(path).exists() {
+    let target = Path::new(path);
+    if path.is_empty() || !target.exists() {
         return api_error(WhooshErrorCode::Hw404DeviceNotFound, "本地文件或目录不存在");
     }
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").args(["-R", path]).spawn();
+    {
+        let mut cmd = std::process::Command::new("open");
+        if target.is_dir() {
+            cmd.arg(path);
+        } else {
+            cmd.args(["-R", path]);
+        }
+        let _ = cmd.spawn();
+    }
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    {
+        let dir_target = if target.is_dir() {
+            target
+        } else {
+            target.parent().unwrap_or(target)
+        };
+        let _ = std::process::Command::new("xdg-open").arg(dir_target).spawn();
+    }
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("explorer")
-        .args(["/select,", path])
-        .spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let raw = canonical.to_string_lossy().replace('/', "\\");
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+        if target.is_dir() {
+            let _ = std::process::Command::new("explorer.exe").arg(&clean).spawn();
+        } else {
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{clean}\""))
+                .spawn();
+        }
+    }
     Json(ApiResponse::ok(json!({ "revealed": true, "path": path }))).into_response()
 }
 
@@ -5343,5 +5669,136 @@ mod tests {
         assert_eq!(received[0].clip_id, "clip_mob_ctrl_1");
         assert_eq!(received[0].text, "Mobile To Desktop Over Control Tunnel");
         let _ = accept_task.await;
+    }
+
+    #[tokio::test]
+    async fn manual_ip_scan_join_supports_probe_only_and_connects_to_mobile_tcp_peer() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let store = Arc::new(WhooshStore::open(None).unwrap());
+        let core = WhooshCoreNode::start(store, 0, 0, false).await.unwrap();
+        let app_state = AppState::new(core.clone());
+        let app = build_app(app_state);
+
+        let mobile_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mob_port = mobile_listener.local_addr().unwrap().port();
+        let mob_peer_id = format!("peer_manual_ip_{}", Uuid::new_v4().simple());
+
+        let mob_pid_task = mob_peer_id.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) =
+                    tokio::time::timeout(Duration::from_secs(3), mobile_listener.accept())
+                        .await
+                        .expect("mobile accept timeout")
+                        .unwrap();
+                let (r, mut w) = tokio::io::split(stream);
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let kind = req
+                    .get("packet_kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if kind == "whoosh_probe_ping" {
+                    let pong = json!({
+                        "packet_kind": "whoosh_probe_pong",
+                        "peer_id": mob_pid_task,
+                        "display_name": "Manual IP iPhone",
+                        "device_type": "mobile",
+                        "fingerprint": "sha256:manualipfp",
+                        "tcp_port": mob_port,
+                        "http_port": 0,
+                    });
+                    w.write_all(format!("{pong}\n").as_bytes()).await.unwrap();
+                    w.flush().await.unwrap();
+                } else if kind == "usb_hello" {
+                    let ack = json!({
+                        "packet_kind": "usb_hello_ack",
+                        "peer_id": mob_pid_task,
+                        "display_name": "Manual IP iPhone",
+                        "device_type": "mobile",
+                        "fingerprint": "sha256:manualipfp",
+                        "tcp_port": mob_port,
+                    });
+                    w.write_all(format!("{ack}\n").as_bytes()).await.unwrap();
+                    w.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    break;
+                }
+            }
+        });
+
+        let target_input = format!("127.0.0.1:{mob_port}");
+        let probe_res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_scan_or_join_room")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "url": target_input,
+                            "probe_only": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_res.status(), StatusCode::OK);
+        let probe_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(probe_res.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(probe_json["data"]["probe_only"], true);
+        assert_eq!(probe_json["data"]["connected"], false);
+        assert_eq!(probe_json["data"]["direct_peer"]["peer_id"], mob_peer_id);
+        assert_eq!(
+            probe_json["data"]["direct_peer"]["display_name"],
+            "Manual IP iPhone"
+        );
+        assert!(
+            !core
+                .list_online_peers()
+                .iter()
+                .any(|p| p.peer_id == mob_peer_id),
+            "probe_only must not register peer before user confirms"
+        );
+
+        let connect_res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ipc/cmd_scan_or_join_room")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "url": target_input,
+                            "probe_only": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(connect_res.status(), StatusCode::OK);
+        let conn_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(connect_res.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conn_json["data"]["connected"], true);
+        assert_eq!(conn_json["data"]["manual_ip"], true);
+        assert!(core
+            .list_online_peers()
+            .iter()
+            .any(|p| p.peer_id == mob_peer_id && p.ip_addr == "127.0.0.1"));
+
+        let _ = server_task.await;
     }
 }
