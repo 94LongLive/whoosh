@@ -2101,8 +2101,6 @@ impl WhooshCoreNode {
             );
         }
 
-        self.active_transfer.remove(&offer.offer_id);
-
         if !eof_received {
             for st in items.values_mut() {
                 let _ = st.out_file.flush().await;
@@ -2129,6 +2127,7 @@ impl WhooshCoreNode {
                 received_bytes: total_written,
             };
             let _ = self.store.add_transfer(&failed_rec);
+            self.active_transfer.remove(&offer.offer_id);
             self.push_system_alert(format!("来自 {} 的文件接收已中断", offer.sender_name));
             return Ok(());
         }
@@ -2136,6 +2135,26 @@ impl WhooshCoreNode {
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         let speed_mbps = (session_written as f64 / (1024.0 * 1024.0)) / elapsed;
         self.update_peak_speed(speed_mbps);
+
+        self.active_transfer.insert(
+            offer.offer_id.clone(),
+            TransferRecord {
+                transfer_id: offer.offer_id.clone(),
+                peer_id: offer.sender_peer_id.clone(),
+                peer_name: offer.sender_name.clone(),
+                direction: "receive".into(),
+                file_name: files_summary.clone(),
+                file_size_bytes: total_bytes,
+                status: TransferStatus::Transferring,
+                progress_pct: 100,
+                speed_mbps,
+                speed_label: format_speed_label(speed_mbps),
+                saved_path: None,
+                blake3_hex: None,
+                created_at_ms: started_at_ms,
+                received_bytes: total_written,
+            },
+        );
 
         let mut all_verified = true;
         let mut last_digest = String::new();
@@ -2145,7 +2164,27 @@ impl WhooshCoreNode {
             let Some(mut st) = items.remove(&f.item_id) else {
                 continue;
             };
-            st.out_file.flush().await?;
+            if let Err(err) = st.out_file.flush().await {
+                let failed_rec = TransferRecord {
+                    transfer_id: offer.offer_id.clone(),
+                    peer_id: offer.sender_peer_id.clone(),
+                    peer_name: offer.sender_name.clone(),
+                    direction: "receive".into(),
+                    file_name: files_summary.clone(),
+                    file_size_bytes: total_bytes,
+                    status: TransferStatus::Failed,
+                    progress_pct: 99,
+                    speed_mbps: 0.0,
+                    speed_label: "保存失败".into(),
+                    saved_path: None,
+                    blake3_hex: None,
+                    created_at_ms: now_millis(),
+                    received_bytes: total_written,
+                };
+                let _ = self.store.add_transfer(&failed_rec);
+                self.active_transfer.remove(&offer.offer_id);
+                return Err(err.into());
+            }
             drop(st.out_file);
             let digest_hex = st.hasher.finalize().to_hex().to_string();
             let size_ok = st.written == st.meta.size_bytes;
@@ -2160,7 +2199,27 @@ impl WhooshCoreNode {
             last_digest = digest_hex.clone();
 
             let final_path = resolve_non_colliding_path(inbox_dir, &st.safe_name);
-            tokio::fs::rename(&st.temp_path, &final_path).await?;
+            if let Err(err) = tokio::fs::rename(&st.temp_path, &final_path).await {
+                let failed_rec = TransferRecord {
+                    transfer_id: offer.offer_id.clone(),
+                    peer_id: offer.sender_peer_id.clone(),
+                    peer_name: offer.sender_name.clone(),
+                    direction: "receive".into(),
+                    file_name: files_summary.clone(),
+                    file_size_bytes: total_bytes,
+                    status: TransferStatus::Failed,
+                    progress_pct: 99,
+                    speed_mbps: 0.0,
+                    speed_label: "保存失败".into(),
+                    saved_path: None,
+                    blake3_hex: None,
+                    created_at_ms: now_millis(),
+                    received_bytes: total_written,
+                };
+                let _ = self.store.add_transfer(&failed_rec);
+                self.active_transfer.remove(&offer.offer_id);
+                return Err(err.into());
+            }
             saved_paths.push(final_path.clone());
             let _ = self.store.delete_checkpoint(&offer.offer_id, f.item_id);
             let rec_id = if multi {
@@ -2194,6 +2253,9 @@ impl WhooshCoreNode {
             };
             let _ = self.store.add_transfer(&rec);
         }
+        // Only remove from active_transfer after all completed TransferRecords are persisted to SQLite
+        // so UI polls never observe an empty active_transfer gap before history is visible.
+        self.active_transfer.remove(&offer.offer_id);
 
         if offer.kvm_drag_drop && all_verified && !saved_paths.is_empty() {
             let armed = self.kvm_drag_drop_armed.swap(false, Ordering::SeqCst);

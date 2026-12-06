@@ -171,7 +171,20 @@ async fn no_cache_middleware(req: Request<Body>, next: Next) -> Response {
     res
 }
 
-fn spawn_backend_threads(loop_proxy: EventLoopProxy<DesktopUserEvent>) {
+fn notify_usb_peers_bye(shared_core: &Arc<std::sync::Mutex<Option<Arc<WhooshCoreNode>>>>) {
+    let core_opt = shared_core.lock().ok().and_then(|g| g.clone());
+    if let Some(core) = core_opt {
+        for entry in core.usb_tx_channels.iter() {
+            let _ = entry.value().send("{\"packet_kind\":\"usb_bye\"}\n".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn spawn_backend_threads(
+    loop_proxy: EventLoopProxy<DesktopUserEvent>,
+    shared_core: Arc<std::sync::Mutex<Option<Arc<WhooshCoreNode>>>>,
+) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -223,6 +236,10 @@ fn spawn_backend_threads(loop_proxy: EventLoopProxy<DesktopUserEvent>) {
                 );
             }));
 
+            if let Ok(mut guard) = shared_core.lock() {
+                *guard = Some(core.clone());
+            }
+
             let state = Arc::new(DesktopRuntimeState {
                 core,
                 loop_proxy: loop_proxy.clone(),
@@ -263,7 +280,9 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<DesktopUserEvent>::with_user_event().build();
     let loop_proxy = event_loop.create_proxy();
-    spawn_backend_threads(event_loop.create_proxy());
+    let shared_core: Arc<std::sync::Mutex<Option<Arc<WhooshCoreNode>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    spawn_backend_threads(event_loop.create_proxy(), shared_core.clone());
     wait_for_local_ui_server("127.0.0.1:14200", Duration::from_secs(3));
     let window = WindowBuilder::new()
         .with_title("whoosh!")
@@ -554,6 +573,7 @@ fn main() {
                 window.set_visible(true);
                 window.set_focus();
             } else if *id == quit_id || app_menu_bindings.quit_app_id.as_ref() == Some(id) {
+                notify_usb_peers_bye(&shared_core);
                 *control_flow = ControlFlow::Exit;
             } else if app_menu_bindings.close_win_id.as_ref() == Some(id) {
                 window.set_visible(false);
@@ -622,6 +642,7 @@ fn main() {
                 window.set_visible(false);
                 #[cfg(not(target_os = "macos"))]
                 {
+                    notify_usb_peers_bye(&shared_core);
                     *control_flow = ControlFlow::Exit;
                 }
             }

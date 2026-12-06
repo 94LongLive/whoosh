@@ -1,14 +1,14 @@
 import { defineConfig } from 'vite';
+import { whooshOfflineLanPlugin } from './vite-offline-lan.mjs';
 
 export default defineConfig({
+  plugins: [whooshOfflineLanPlugin()],
   server: {
+    host: '0.0.0.0',
     port: 5133,
-    proxy: {
-      '/v1': {
-        target: 'http://127.0.0.1:8080',
-        changeOrigin: true,
-        ws: true,
-      },
-    },
+  },
+  preview: {
+    host: '0.0.0.0',
+    port: 5133,
   },
 });

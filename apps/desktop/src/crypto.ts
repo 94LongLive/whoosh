@@ -13,7 +13,7 @@ function fromBase64Url(str: string): Uint8Array {
 }
 
 export function generateRoomKeyBase64Url(): string {
-  const raw = new Uint8Array(32);
+  const raw = new Uint8Array(16);
   crypto.getRandomValues(raw);
   return toBase64Url(raw);
 }

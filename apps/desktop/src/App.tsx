@@ -630,7 +630,149 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function parsePairingLink(raw: string): { roomId: string; secretKey: string } | null {
+function hexFingerprintToB64Url(hexColon: string): string | null {
+  const clean = hexColon.replace(/:/g, '').trim();
+  if (clean.length !== 64 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64UrlToHexFingerprint(b64Url: string): string | null {
+  try {
+    const padded = b64Url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64Url.length + 3) % 4);
+    const bin = atob(padded);
+    if (bin.length !== 32) return null;
+    const parts: string[] = [];
+    for (let i = 0; i < 32; i++) {
+      parts.push(bin.charCodeAt(i).toString(16).padStart(2, '0').toUpperCase());
+    }
+    return parts.join(':');
+  } catch {
+    return null;
+  }
+}
+
+function encodeCompactSdp(desc: RTCSessionDescriptionInit): string {
+  const sdp = desc.sdp || '';
+  const t = desc.type === 'answer' ? 'a' : 'o';
+  const ufrag = sdp.match(/^a=ice-ufrag:(\S+)/m)?.[1];
+  const pwd = sdp.match(/^a=ice-pwd:(\S+)/m)?.[1];
+  const fpHex = sdp.match(/^a=fingerprint:sha-256 ([0-9A-Fa-f:]+)/m)?.[1];
+  const fpB64 = fpHex ? hexFingerprintToB64Url(fpHex) : null;
+  if (!ufrag || !pwd || !fpB64) {
+    return btoa(unescape(encodeURIComponent(JSON.stringify(desc))));
+  }
+  const mid = sdp.match(/^a=mid:(\S+)/m)?.[1] || '0';
+  const mPort = sdp.match(/^m=application (\d+) /m)?.[1] || '9';
+  const setupRaw = sdp.match(/^a=setup:(\S+)/m)?.[1] || (t === 'o' ? 'actpass' : 'active');
+  const setupCode = setupRaw === 'active' ? 'a' : setupRaw === 'passive' ? 'p' : 'x';
+  const sctp = sdp.match(/^a=sctp-port:(\d+)/m)?.[1] || '5000';
+
+  type Cand = { addr: string; port: string; typ: 'h' | 's'; rank: number };
+  const cands: Cand[] = [];
+  const seenCand = new Set<string>();
+  for (const line of sdp.split(/\r?\n/)) {
+    if (!line.startsWith('a=candidate:')) continue;
+    const m = line.match(
+      /^a=candidate:\S+ \d+ udp \d+ (\S+) (\d+) typ (host|srflx)\b/i,
+    );
+    if (!m) continue;
+    const addr = m[1];
+    const port = m[2];
+    const typ: 'h' | 's' = m[3].toLowerCase() === 'srflx' ? 's' : 'h';
+    const key = `${addr}~${port}~${typ}`;
+    if (seenCand.has(key)) continue;
+    seenCand.add(key);
+    const isIpv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(addr);
+    const isMdns = addr.toLowerCase().endsWith('.local');
+    const rank =
+      typ === 'h' && isIpv4 ? 0 : typ === 's' && isIpv4 ? 1 : typ === 'h' && isMdns ? 2 : typ === 'h' ? 3 : 4;
+    cands.push({ addr, port, typ, rank });
+  }
+  cands.sort((a, b) => a.rank - b.rank);
+  const picked = cands.slice(0, 2).map((c) => `${c.addr}~${c.port}~${c.typ}`);
+  const portField = mPort !== '9' ? `${sctp}:${mPort}` : sctp;
+  return `w1|${t}|${mid}|${setupCode}|${portField}|${ufrag}|${pwd}|${fpB64}|${picked.join(',')}`;
+}
+
+function decodeCompactSdp(raw: string): RTCSessionDescriptionInit | null {
+  let target = raw.trim();
+  if (!target) return null;
+  if (/^https?:\/\//i.test(target) || target.includes('?o=') || target.includes('&o=')) {
+    const m = target.match(/[?&]o=([^&#]+)/);
+    if (m) {
+      try {
+        target = decodeURIComponent(m[1]);
+      } catch {
+        // keep target
+      }
+    }
+  }
+  if (!target.startsWith('w1|')) return null;
+  const parts = target.split('|');
+  if (parts.length < 9) return null;
+  const [, tCode, mid, setupCode, portField, ufrag, pwd, fpB64, candStr] = parts;
+  const type: RTCSdpType | null = tCode === 'o' ? 'offer' : tCode === 'a' ? 'answer' : null;
+  const fpColons = b64UrlToHexFingerprint(fpB64);
+  if (!type || !mid || !ufrag || !pwd || !fpColons) return null;
+  const setup = setupCode === 'a' ? 'active' : setupCode === 'p' ? 'passive' : 'actpass';
+  const [sctpStr, mPortStr] = portField.split(':');
+  const sctp = sctpStr || '5000';
+  const mPort = mPortStr || '9';
+
+  const candLines: string[] = [];
+  if (candStr) {
+    candStr.split(',').forEach((entry, idx) => {
+      const [addr, port, kind] = entry.split('~');
+      if (!addr || !port) return;
+      const typ = kind === 's' ? 'srflx' : 'host';
+      const prio = typ === 'host' ? 2122260223 - idx : 1686052607 - idx;
+      const raddr = typ === 'srflx' ? ' raddr 0.0.0.0 rport 0' : '';
+      candLines.push(`a=candidate:${idx + 1} 1 udp ${prio} ${addr} ${port} typ ${typ}${raddr}`);
+    });
+  }
+
+  const lines = [
+    'v=0',
+    'o=- 4611731400430051336 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    `a=group:BUNDLE ${mid}`,
+    'a=msid-semantic: WMS',
+    `m=application ${mPort} UDP/DTLS/SCTP webrtc-datachannel`,
+    'c=IN IP4 0.0.0.0',
+    `a=ice-ufrag:${ufrag}`,
+    `a=ice-pwd:${pwd}`,
+    `a=fingerprint:sha-256 ${fpColons}`,
+    `a=setup:${setup}`,
+    `a=mid:${mid}`,
+    `a=sctp-port:${sctp}`,
+    'a=max-message-size:262144',
+    ...candLines,
+  ];
+  return { type, sdp: `${lines.join('\r\n')}\r\n` };
+}
+
+function tryParseOfflineSdpCode(raw: string): RTCSessionDescriptionInit | null {
+  const compact = decodeCompactSdp(raw);
+  if (compact) return compact;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(escape(atob(raw.trim())))) as Partial<RTCSessionDescriptionInit>;
+    if ((parsed.type === 'offer' || parsed.type === 'answer') && typeof parsed.sdp === 'string') {
+      return { type: parsed.type, sdp: parsed.sdp };
+    }
+  } catch {
+    // not an offline SDP code
+  }
+  return null;
+}
+
+function parsePairingLink(raw: string): { roomId: string; secretKey: string; wsUrl?: string } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   try {
@@ -639,7 +781,13 @@ function parsePairingLink(raw: string): { roomId: string; secretKey: string } | 
     const keyMatch = parsed.hash.match(/key=([^&]+)/);
     const secretKey = keyMatch ? keyMatch[1] : '';
     if (!roomId || !secretKey) return null;
-    return { roomId, secretKey };
+    let wsUrl: string | undefined;
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'http:' || proto === 'https:' || proto === 'ws:' || proto === 'wss:') {
+      const wsScheme = proto === 'https:' || proto === 'wss:' ? 'wss' : 'ws';
+      wsUrl = `${wsScheme}://${parsed.host}/v1/ws`;
+    }
+    return { roomId, secretKey, wsUrl };
   } catch {
     const rMatch = trimmed.match(/[?&]r=([A-Za-z0-9_-]+)/);
     const kMatch = trimmed.match(/key=([^&\s]+)/);
@@ -718,6 +866,9 @@ export default function App() {
   const kvmLastMouseRef = useRef<{ x: number; y: number } | null>(null);
   const [usbActive, setUsbActive] = useState(false);
   const [qrUrl, setQrUrl] = useState('');
+  const [qrZoomUrl, setQrZoomUrl] = useState('');
+  const [offlineAnswerCode, setOfflineAnswerCode] = useState('');
+  const [offlineAnswerQrUrl, setOfflineAnswerQrUrl] = useState('');
   const [pairingUrl, setPairingUrl] = useState('');
   const [activeRoomId, setActiveRoomId] = useState('');
   const [activeRoomKey, setActiveRoomKey] = useState('');
@@ -880,6 +1031,8 @@ export default function App() {
     peerName: string;
     totalBytes: number;
     receivedTotal: number;
+    expectedFiles: number;
+    completedFiles: number;
     startedAt: number;
   } | null>(null);
   const rxFileRef = useRef<{
@@ -889,8 +1042,12 @@ export default function App() {
     startedAt: number;
     chunks: Uint8Array[];
   } | null>(null);
+  const loadSeqRef = useRef<number>(0);
+  const appliedLoadSeqRef = useRef<number>(0);
+  const lastLanActiveSeenAtRef = useRef<number>(0);
 
   const loadAll = async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const [pRes, hRes, hwRes, kvmRes, chatRes] = await Promise.all([
         fetch(`${API_BASE}/ipc/discovery.list_peers`).then((r) => r.json()),
@@ -899,6 +1056,8 @@ export default function App() {
         fetch(`${API_BASE}/ipc/kvm.list`).then((r) => r.json()),
         fetch(`${API_BASE}/ipc/chat.state`).then((r) => r.json()).catch(() => ({ success: false })),
       ]);
+      if (seq < appliedLoadSeqRef.current) return;
+      appliedLoadSeqRef.current = seq;
       if (pRes.success) {
         if (pRes.data.self_identity?.peer_id) {
           setSelfIdentity({
@@ -985,8 +1144,45 @@ export default function App() {
           (hRes.data.active_send as TransferItem | null) ||
           backendActive[0] ||
           null;
+        const findDoneRec = (id: string) =>
+          list.find((t) => t.transfer_id === id || t.transfer_id.startsWith(`${id}_`));
         setActiveReceive((prev) => {
           if (focusedBackend) {
+            lastLanActiveSeenAtRef.current = Date.now();
+            if (
+              prev &&
+              prev.id === focusedBackend.transfer_id &&
+              (prev.status === 'completed' || prev.status === 'failed')
+            ) {
+              return prev;
+            }
+            const alreadyDone = findDoneRec(focusedBackend.transfer_id);
+            if (
+              alreadyDone &&
+              (alreadyDone.status === 'completed' ||
+                alreadyDone.status === 'failed' ||
+                alreadyDone.status === 'rejected')
+            ) {
+              const failed = alreadyDone.status === 'failed' || alreadyDone.status === 'rejected';
+              return {
+                id: focusedBackend.transfer_id,
+                source: 'lan',
+                direction: focusedBackend.direction === 'send' ? 'send' : 'receive',
+                peerName: prev?.peerName || focusedBackend.peer_name,
+                fileSummary: prev?.fileSummary || focusedBackend.file_name,
+                progressPct: failed ? prev?.progressPct ?? alreadyDone.progress_pct : 100,
+                receivedBytes: failed
+                  ? alreadyDone.received_bytes ?? prev?.receivedBytes ?? 0
+                  : prev?.totalBytes || alreadyDone.file_size_bytes || prev?.receivedBytes || 0,
+                totalBytes: prev?.totalBytes || alreadyDone.file_size_bytes || 0,
+                speedMbps: failed ? 0 : alreadyDone.speed_mbps ?? prev?.speedMbps,
+                speedLabel: alreadyDone.speed_label || prev?.speedLabel || (failed ? '传输已中断' : ''),
+                startedAtMs: prev?.startedAtMs || focusedBackend.created_at_ms || Date.now(),
+                completedAtMs: prev?.completedAtMs || Date.now(),
+                status: failed ? 'failed' : 'completed',
+                savedPath: failed ? prev?.savedPath : alreadyDone.saved_path,
+              };
+            }
             const isSend = focusedBackend.direction === 'send';
             const sameId = prev && prev.id === focusedBackend.transfer_id;
             return {
@@ -1010,9 +1206,7 @@ export default function App() {
             };
           }
           if (prev && prev.source === 'lan' && (prev.status === 'receiving' || prev.status === 'sending')) {
-            const doneRec = list.find(
-              (t) => t.transfer_id === prev.id || t.transfer_id.startsWith(`${prev.id}_`),
-            );
+            const doneRec = findDoneRec(prev.id);
             if (doneRec) {
               const failed = doneRec.status === 'failed' || doneRec.status === 'rejected';
               return {
@@ -1032,9 +1226,11 @@ export default function App() {
                 savedPath: failed ? prev.savedPath : doneRec.saved_path,
               };
             }
+            const idleMs =
+              Date.now() - (lastLanActiveSeenAtRef.current || prev.startedAtMs || Date.now());
             const ageMs = Date.now() - (prev.startedAtMs || Date.now());
             if (
-              (prev.status === 'receiving' && ageMs > 2500) ||
+              (prev.status === 'receiving' && idleMs > 8000 && ageMs > 8000) ||
               (prev.status === 'sending' && !sendingBusyRef.current && ageMs > 1500)
             ) {
               return {
@@ -1767,7 +1963,9 @@ export default function App() {
     dc.onerror = () => {
       failWebRtcTransfer('WebRTC 连接异常中断');
     };
-    dc.onmessage = async (evt) => {
+    let dcQueue = Promise.resolve();
+    let remoteConfirmedEarly = false;
+    const handleMessage = async (evt: MessageEvent) => {
       if (typeof evt.data === 'string') {
         const msg = JSON.parse(evt.data) as {
           type: string;
@@ -1802,6 +2000,11 @@ export default function App() {
             (tp) => tp.peer_id === pid && tp.trust_level === 'trusted_permanent',
           );
           if (alreadyTrusted) {
+            try {
+              dc.send(JSON.stringify({ type: 'rtc_pair_decision', accepted: true }));
+            } catch {
+              // ignore
+            }
             setRtcPeerVerified(true);
             setRtcPinModal(null);
           } else {
@@ -1818,7 +2021,7 @@ export default function App() {
               fingerprint: fp || 'sha256:webrtc',
               pinDigits,
               localConfirmed: false,
-              remoteConfirmed: false,
+              remoteConfirmed: remoteConfirmedEarly,
             });
           }
         } else if (msg.type === 'rtc_pair_decision') {
@@ -1829,6 +2032,7 @@ export default function App() {
             cleanupWebRtc();
             return;
           }
+          remoteConfirmedEarly = true;
           const cur = rtcPinModalRef.current;
           if (cur) {
             if (cur.localConfirmed) {
@@ -1935,6 +2139,8 @@ export default function App() {
               peerName: 'WebRTC Peer',
               totalBytes: msg.size ?? 0,
               receivedTotal: 0,
+              expectedFiles: 1,
+              completedFiles: 0,
               startedAt: performance.now(),
             };
           }
@@ -1979,8 +2185,12 @@ export default function App() {
             message: `HTTP ${httpRes.status}`,
             data: {},
           }));
+          if (rxBatchRef.current) {
+            rxBatchRef.current.completedFiles += 1;
+          }
           const batchDone =
             !rxBatchRef.current ||
+            rxBatchRef.current.completedFiles >= rxBatchRef.current.expectedFiles ||
             rxBatchRef.current.receivedTotal >= rxBatchRef.current.totalBytes;
           if (batchDone) {
             rxBatchRef.current = null;
@@ -1990,10 +2200,13 @@ export default function App() {
               ? {
                   ...prev,
                   progressPct: batchDone ? 100 : prev.progressPct,
+                  receivedBytes: batchDone
+                    ? Math.max(prev.receivedBytes, prev.totalBytes)
+                    : prev.receivedBytes,
                   speedMbps,
                   speedLabel: `${speedMbps.toFixed(1)} MB/s`,
                   completedAtMs: batchDone ? Date.now() : prev.completedAtMs,
-                  status: batchDone ? 'completed' : 'receiving',
+                  status: batchDone ? (res.success ? 'completed' : 'failed') : 'receiving',
                   savedPath: res.success ? res.data.saved_path : prev.savedPath,
                 }
               : null,
@@ -2032,6 +2245,9 @@ export default function App() {
           );
         }
       }
+    };
+    dc.onmessage = (evt) => {
+      dcQueue = dcQueue.then(() => handleMessage(evt)).catch(() => {});
     };
   };
 
@@ -2125,9 +2341,10 @@ export default function App() {
     setQrBundleMeta(nextMeta);
     setPairingUrl(finalLink);
     const qr = await QRCode.toDataURL(finalLink, {
-      width: 200,
-      margin: 1,
+      width: 520,
+      margin: 2,
       errorCorrectionLevel: 'L',
+      color: { dark: '#000000', light: '#ffffff' },
     });
     setQrUrl(qr);
     setGeneratingQr(false);
@@ -2168,18 +2385,19 @@ export default function App() {
     }
   };
 
-  const connectWebRtcRoom = (existingRoom?: string, existingKey?: string) => {
+  const connectWebRtcRoom = (existingRoom?: string, existingKey?: string, overrideWsUrl?: string) => {
     wsRef.current?.close();
     cleanupWebRtc();
 
     const creator = !existingRoom;
     isCreatorRef.current = creator;
     const secretKey = existingKey || generateRoomKeyBase64Url();
+    const targetWsUrl = overrideWsUrl || WS_URL;
 
     setRtcState('connecting');
     setRtcStatusLabel(creator ? '等待对端扫码接入...' : '正在加入加密信令房间...');
 
-    const ws = new WebSocket(WS_URL);
+    const ws = new WebSocket(targetWsUrl);
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -2253,7 +2471,7 @@ export default function App() {
     };
 
     ws.onerror = () => {
-      setToast(`无法连接本地信令服务 ${WS_URL}`);
+      setToast(`无法连接信令服务 ${targetWsUrl}`);
       setRtcState('idle');
       setRtcStatusLabel('信令连接失败');
     };
@@ -2337,6 +2555,71 @@ export default function App() {
     }
     setJoiningExternal(true);
     try {
+      const offlineSdp = tryParseOfflineSdpCode(trimmed);
+      if (offlineSdp) {
+        if (offlineSdp.type === 'offer') {
+          cleanupWebRtc();
+          const pc = new RTCPeerConnection({
+            iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
+          });
+          pcRef.current = pc;
+          pc.ondatachannel = (ev) => setupDataChannel(ev.channel);
+          await pc.setRemoteDescription(new RTCSessionDescription(offlineSdp));
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          await new Promise<void>((resolve) => {
+            const t = window.setTimeout(resolve, 1200);
+            pc.onicegatheringstatechange = () => {
+              if (pc.iceGatheringState === 'complete') {
+                window.clearTimeout(t);
+                resolve();
+              }
+            };
+          });
+          const answerCode = encodeCompactSdp(pc.localDescription || ans);
+          setOfflineAnswerCode(answerCode);
+          try {
+            const aqr = await QRCode.toDataURL(answerCode, {
+              width: 520,
+              margin: 2,
+              errorCorrectionLevel: 'L',
+              color: { dark: '#000000', light: '#ffffff' },
+            });
+            setOfflineAnswerQrUrl(aqr);
+          } catch {
+            setOfflineAnswerQrUrl('');
+          }
+          try {
+            await navigator.clipboard?.writeText(answerCode);
+          } catch {
+            // ignore clipboard failure
+          }
+          setExternalUrl('');
+          showToast('已解析网页离线发起码并生成应答码（已自动复制），请发回网页端完成连接', 'success');
+          return;
+        }
+        if (offlineSdp.type === 'answer' && pcRef.current) {
+          await pcRef.current.setRemoteDescription(new RTCSessionDescription(offlineSdp));
+          setExternalUrl('');
+          showToast('已导入网页应答码，正在建立离线 P2P 直连…', 'info');
+          return;
+        }
+        showToast('请先生成本机发起码后再导入应答码', 'error');
+        return;
+      }
+
+      const parsedWebOrPair = parsePairingLink(trimmed);
+      if (parsedWebOrPair?.wsUrl && !trimmed.includes('ep=')) {
+        connectWebRtcRoom(
+          parsedWebOrPair.roomId,
+          parsedWebOrPair.secretKey,
+          parsedWebOrPair.wsUrl,
+        );
+        setExternalUrl('');
+        showToast('正在连接网页端信令房间…', 'info');
+        return;
+      }
+
       const manualIp = isManualIpInput(trimmed);
       let joinedDirect = false;
       try {
@@ -2357,6 +2640,17 @@ export default function App() {
             res?.message || '未能探测到该 IP 上的 Whoosh! 设备，请确认对方已打开 App 且在同一局域网',
             'error',
           );
+          return;
+        }
+        if (res?.success && res.data?.web_ws_url) {
+          connectWebRtcRoom(
+            String(res.data.room_id || ''),
+            String(res.data.secret_key || ''),
+            String(res.data.web_ws_url),
+          );
+          setExternalUrl('');
+          joinedDirect = true;
+          showToast('已解密网页端多路径二维码并接入信令房间', 'success');
           return;
         }
         if (res?.success && res.data?.direct_peer) {
@@ -2383,10 +2677,10 @@ export default function App() {
       if (!joinedDirect) {
         const parsed = parsePairingLink(trimmed);
         if (!parsed) {
-          setToast('输入格式无效：请粘贴加密配对链接或输入设备 IP（如 192.168.1.25）');
+          setToast('输入格式无效：请粘贴加密配对链接、网页离线码或输入设备 IP');
           return;
         }
-        connectWebRtcRoom(parsed.roomId, parsed.secretKey);
+        connectWebRtcRoom(parsed.roomId, parsed.secretKey, parsed.wsUrl);
       }
     } finally {
       setJoiningExternal(false);
@@ -3646,6 +3940,7 @@ export default function App() {
     setPendingTofu(null);
     setIncomingPinModal(null);
     if (accept && !offer.pair_only) {
+      lastLanActiveSeenAtRef.current = Date.now();
       setActiveReceive({
         id: offer.offer_id,
         source: 'lan',
@@ -3756,6 +4051,8 @@ export default function App() {
         peerName: offer.senderName,
         totalBytes: offer.totalBytes,
         receivedTotal: 0,
+        expectedFiles: Math.max(offer.files.length, 1),
+        completedFiles: 0,
         startedAt: performance.now(),
       };
       setActiveReceive({
@@ -4477,6 +4774,44 @@ export default function App() {
         </div>
         );
       })()}
+
+      {qrZoomUrl && (
+        <div
+          className="modal-backdrop"
+          data-testid="desk-qr-zoom-modal"
+          onClick={() => setQrZoomUrl('')}
+        >
+          <div
+            className="modal-panel"
+            style={{ textAlign: 'center', maxWidth: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ margin: '0 0 10px' }}>放大扫码连接</h3>
+            <img
+              src={qrZoomUrl}
+              alt="Zoomed Pairing QR"
+              style={{
+                width: 340,
+                height: 340,
+                maxWidth: '100%',
+                display: 'block',
+                margin: '0 auto 14px',
+                borderRadius: 16,
+                background: '#fff',
+                padding: 10,
+                boxSizing: 'border-box',
+              }}
+            />
+            <button
+              type="button"
+              className="pill-btn primary"
+              onClick={() => setQrZoomUrl('')}
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Manual Public IP (IPv4 / IPv6) Configuration Modal */}
       {showManualPublicIpModal && (
@@ -5571,9 +5906,15 @@ export default function App() {
             <div className="qr-pairing-layout">
               {qrUrl ? (
                 <div className="qr-code-frame">
-                  <img src={qrUrl} alt="Pairing QR" style={{ width: 184, height: 184, display: 'block' }} />
+                  <img
+                    src={qrUrl}
+                    alt="Pairing QR"
+                    title="点击放大二维码"
+                    onClick={() => setQrZoomUrl(qrUrl)}
+                    style={{ width: 232, height: 232, display: 'block', cursor: 'zoom-in', borderRadius: 12 }}
+                  />
                   <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--accent)' }}>
-                    全路径加密配对码
+                    全路径加密配对码 · 点击放大
                   </span>
                 </div>
               ) : (
@@ -5723,16 +6064,72 @@ export default function App() {
               </div>
             </div>
 
-            <h3 style={{ marginTop: 18 }}>2. 接入外部配对链接或手动输入 IP 地址</h3>
+            <h3 style={{ marginTop: 18 }}>2. 接入外部配对链接、网页离线码或手动输入 IP 地址</h3>
             <input
               className="desk-input"
               data-testid="desk-join-input"
               disabled={joiningExternal}
               value={externalUrl}
               onChange={(e) => setExternalUrl(e.target.value)}
-              placeholder="粘贴加密配对链接 whoosh://pair?... 或输入 IP（如 192.168.1.25）"
+              placeholder="粘贴配对链接 (whoosh://... / http://...?r=...)、网页离线码 (w1|...) 或输入 IP"
               style={{ marginBottom: 10 }}
             />
+            {offlineAnswerCode && (
+              <div
+                className="origin-hint-box"
+                data-testid="desk-offline-answer-box"
+                style={{ marginTop: 12, display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}
+              >
+                {offlineAnswerQrUrl && (
+                  <img
+                    src={offlineAnswerQrUrl}
+                    alt="Offline Answer QR"
+                    title="点击放大应答二维码"
+                    onClick={() => setQrZoomUrl(offlineAnswerQrUrl)}
+                    style={{ width: 168, height: 168, borderRadius: 12, background: '#fff', cursor: 'zoom-in' }}
+                  />
+                )}
+                <div style={{ flex: 1, minWidth: 220 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 6 }}>
+                    已生成网页离线应答码（在网页端扫码或粘贴导入即可建立直连）
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      background: '#fff',
+                      padding: 8,
+                      borderRadius: 10,
+                      wordBreak: 'break-all',
+                      marginBottom: 8,
+                    }}
+                  >
+                    {offlineAnswerCode}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="pill-btn primary"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(offlineAnswerCode);
+                        setToast('已复制离线应答码');
+                      }}
+                    >
+                      复制应答码
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => {
+                        setOfflineAnswerCode('');
+                        setOfflineAnswerQrUrl('');
+                      }}
+                    >
+                      收起
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
             <button
               className="pill-btn primary"
               data-testid="desk-join-btn"

@@ -2018,4 +2018,75 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp_rx);
     }
+
+    #[tokio::test]
+    async fn receiver_completes_transfer_atomically_without_active_transfer_gap() {
+        let store_rx = Arc::new(WhooshStore::open(None).unwrap());
+        let id_rx = store_rx.get_identity().unwrap();
+        let tmp_rx = std::env::temp_dir().join(format!("whoosh_rx_atomic_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_rx).unwrap();
+        let mut prefs_rx = store_rx.get_prefs().unwrap();
+        prefs_rx.save_dir = tmp_rx.to_string_lossy().to_string();
+        store_rx.save_prefs(&prefs_rx).unwrap();
+        let node_rx = WhooshCoreNode::start(store_rx.clone(), 0, 0, false).await.unwrap();
+        node_rx
+            .require_accept_for_trusted
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let store_tx = Arc::new(WhooshStore::open(None).unwrap());
+        let id_tx = store_tx.get_identity().unwrap();
+        let node_tx = WhooshCoreNode::start(store_tx.clone(), 0, 0, false).await.unwrap();
+
+        let _ = store_rx.upsert_trusted_peer(&PeerDevice {
+            peer_id: id_tx.peer_id.clone(),
+            display_name: "SenderNode".into(),
+            device_type: "mobile".into(),
+            fingerprint: id_tx.fingerprint.clone(),
+            transport: TransportKind::LanQuic,
+            trust_level: TrustLevel::TrustedPermanent,
+            network_hint: "127.0.0.1".into(),
+            online: true,
+            ip_addr: "127.0.0.1".into(),
+            tcp_port: node_tx.tcp_port,
+            http_port: 0,
+            accent_hex: "#D0F0DC".into(),
+            badge_hex: "#10B981".into(),
+            remark: String::new(),
+            error_message: String::new(),
+        });
+
+        let payload = vec![0x5Au8; 640 * 1024];
+        let addr_rx: SocketAddr = format!("127.0.0.1:{}", node_rx.tcp_port).parse().unwrap();
+        let offer_id = format!("atomic_rx_{}", Uuid::new_v4().simple());
+        let tx_res = node_tx
+            .send_batch_bytes_with_offer_id(
+                addr_rx,
+                &id_rx.peer_id,
+                "ReceiverNode",
+                offer_id.clone(),
+                vec![("atomic_payload.bin".into(), payload.clone())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(tx_res.len(), 1);
+        assert_eq!(tx_res[0].status, TransferStatus::Completed);
+
+        // Once sender finishes after receiving complete ACK, receiver must have
+        // zero active_transfer entries and Completed record + saved file in store.
+        assert!(
+            node_rx.active_transfer.get(&offer_id).is_none(),
+            "receiver must clear active_transfer once completed"
+        );
+        let rx_history = store_rx.list_transfers().unwrap();
+        let rec = rx_history
+            .iter()
+            .find(|r| r.transfer_id == offer_id)
+            .expect("receiver history must already contain completed record immediately");
+        assert_eq!(rec.status, TransferStatus::Completed);
+        assert_eq!(rec.progress_pct, 100);
+        let saved = rec.saved_path.as_ref().expect("saved_path must be set");
+        assert_eq!(std::fs::read(saved).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&tmp_rx);
+    }
 }
